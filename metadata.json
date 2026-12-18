@@ -1,0 +1,6 @@
+{
+  "name": "Cineverse 3D",
+  "description": "Next-generation 3D cinema ticket booking platform with interactive Three.js auditorium seat selection, real-time Socket.IO availability, and digital QR ticketing.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

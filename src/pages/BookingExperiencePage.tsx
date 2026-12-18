@@ -1,0 +1,911 @@
+import React, { lazy, Suspense, useEffect, useMemo, useState } from 'react';
+import { Link, useNavigate, useParams } from 'react-router-dom';
+import { doc, serverTimestamp, setDoc } from 'firebase/firestore';
+import {
+  AlertCircle,
+  ArrowLeft,
+  CheckCircle2,
+  Clock,
+  CreditCard,
+  Eye,
+  Popcorn,
+  ShieldCheck,
+  Sparkles,
+  Trash2,
+  Wifi,
+  X,
+} from 'lucide-react';
+import {
+  Auditorium,
+  AuditoriumSeatConfig,
+  Booking,
+  Cinema,
+  FoodItem,
+  Movie,
+  PaymentMethod,
+  PlatformSettings,
+  Show,
+} from '../../shared/types';
+import { DigitalTicketCard } from '../components/booking/DigitalTicketCard';
+import { FoodSelector } from '../components/booking/FoodSelector';
+import { SeatMap2D } from '../components/booking/SeatMap2D';
+import { useAuth } from '../context/AuthContext';
+import { db, handleFirestoreError, OperationType } from '../firebase';
+import { useSocketShow } from '../hooks/useSocketShow';
+import { getTopRecommendedSeatIds } from '../utils/seatRecommendation';
+
+const LazyCinemaCanvas = lazy(() =>
+  import('../components/cinema3d/CinemaCanvas').then((m) => ({
+    default: m.CinemaCanvas,
+  }))
+);
+
+type ViewMode = '3d' | '2d';
+type DrawerTab = 'cart' | 'food' | 'payment';
+
+interface PaymentCapabilities {
+  [key: string]: {
+    enabled: boolean;
+    mode: 'live' | 'sandbox';
+    label: string;
+    region: string;
+  };
+}
+
+interface BookingExperiencePageProps {
+  isHomePage?: boolean;
+}
+
+export const BookingExperiencePage: React.FC<BookingExperiencePageProps> = ({
+  isHomePage = false,
+}) => {
+  const { showId: routeShowId } = useParams<{ showId: string }>();
+  const navigate = useNavigate();
+  const { user, setAuthModalOpen } = useAuth();
+
+  const [activeShowId, setActiveShowId] = useState<string | undefined>(routeShowId);
+  const [show, setShow] = useState<Show | null>(null);
+  const [movie, setMovie] = useState<Movie | null>(null);
+  const [allMovies, setAllMovies] = useState<Movie[]>([]);
+  const [allShows, setAllShows] = useState<Show[]>([]);
+  const [allCinemas, setAllCinemas] = useState<Cinema[]>([]);
+  const [cinema, setCinema] = useState<Cinema | null>(null);
+  const [auditorium, setAuditorium] = useState<Auditorium | null>(null);
+  const [foodItems, setFoodItems] = useState<FoodItem[]>([]);
+  const [settings, setSettings] = useState<PlatformSettings>({
+    cashAtCounterEnabled: true,
+    seatLockTimeoutSeconds: 300,
+    taxRatePercent: 13,
+    convenienceFeePerTicketNpr: 35,
+  });
+  const [paymentCaps, setPaymentCaps] = useState<PaymentCapabilities | null>(null);
+  const [loading, setLoading] = useState(true);
+
+  const [viewMode, setViewMode] = useState<ViewMode>('3d');
+  const [checkoutOpen, setCheckoutOpen] = useState(false);
+  const [drawerTab, setDrawerTab] = useState<DrawerTab>('cart');
+  const [foodCart, setFoodCart] = useState<Record<string, number>>({});
+  const [couponInput, setCouponInput] = useState('');
+  const [appliedCoupon, setAppliedCoupon] = useState<{
+    code: string;
+    discountNpr: number;
+    message: string;
+  } | null>(null);
+  const [couponError, setCouponError] = useState<string | null>(null);
+
+  // Customer info
+  const [customerName, setCustomerName] = useState('');
+  const [customerEmail, setCustomerEmail] = useState('');
+  const [customerPhone, setCustomerPhone] = useState('');
+
+  // Payment & confirmation
+  const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('esewa');
+  const [submitting, setSubmitting] = useState(false);
+  const [checkoutError, setCheckoutError] = useState<string | null>(null);
+  const [confirmedBooking, setConfirmedBooking] = useState<Booking | null>(null);
+  const [countdownSec, setCountdownSec] = useState<number>(0);
+
+  useEffect(() => {
+    if (routeShowId) {
+      setActiveShowId(routeShowId);
+    }
+  }, [routeShowId]);
+
+  const {
+    connected,
+    sessionId,
+    bookedSeats,
+    myLockedSeats,
+    otherLockedSeats,
+    earliestExpiry,
+    lockError,
+    setLockError,
+    toggleSeatLock,
+    setInitialShowSeats,
+  } = useSocketShow(activeShowId, user?.uid);
+
+  useEffect(() => {
+    if (user) {
+      if (!customerName && user.displayName) setCustomerName(user.displayName);
+      if (!customerEmail && user.email) setCustomerEmail(user.email);
+    }
+  }, [user]);
+
+  // Initial catalog + default featured showtime resolution when rendered on homepage `/`
+  useEffect(() => {
+    let cancelled = false;
+    if (!show) setLoading(true);
+    Promise.all([
+      fetch('/api/movies').then((r) => r.json()),
+      fetch('/api/shows').then((r) => r.json()),
+      fetch('/api/cinemas').then((r) => r.json()),
+      fetch('/api/food-items').then((r) => r.json()),
+      fetch('/api/health').then((r) => r.json()),
+    ])
+      .then(([moviesData, showsData, cinemasData, foodData, healthData]) => {
+        if (cancelled) return;
+        const moviesList: Movie[] = moviesData.movies || [];
+        const showsList: Show[] = showsData.shows || [];
+        setAllMovies(moviesList);
+        setAllShows(showsList);
+        setAllCinemas(cinemasData.cinemas || []);
+        setFoodItems(foodData.foodItems || []);
+        if (healthData.settings) setSettings(healthData.settings);
+        if (healthData.payments) setPaymentCaps(healthData.payments);
+
+        if (!routeShowId && !activeShowId) {
+          const featured =
+            moviesList.find((m) => m.featured && m.status === 'now_showing') || moviesList[0];
+          const defaultShow =
+            showsList.find((s) => s.movieId === featured?.id && s.bookingOpen) || showsList[0];
+          if (defaultShow) {
+            setActiveShowId(defaultShow.id);
+          } else {
+            setLoading(false);
+          }
+        } else if (!routeShowId && activeShowId && show) {
+          setLoading(false);
+        }
+      })
+      .catch((err) => {
+        console.error('Failed to load cinema catalog:', err);
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [routeShowId]);
+
+  // Load selected show details & auditorium 3D geometry
+  useEffect(() => {
+    if (!activeShowId) return;
+    let cancelled = false;
+    setLoading(true);
+    fetch(`/api/shows/${encodeURIComponent(activeShowId)}`)
+      .then((r) => {
+        if (!r.ok) throw new Error('Showtime not found');
+        return r.json();
+      })
+      .then((showData) => {
+        if (cancelled) return;
+        if (showData.show) {
+          setShow(showData.show);
+          setMovie(showData.movie);
+          setCinema(showData.cinema);
+          setAuditorium(showData.auditorium);
+          setInitialShowSeats(showData.show.bookedSeats || [], showData.show.lockedSeats || []);
+        }
+      })
+      .catch((err) => {
+        console.error('Failed to load showtime:', err);
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeShowId]);
+
+  useEffect(() => {
+    if (!earliestExpiry) {
+      setCountdownSec(0);
+      return;
+    }
+    const update = () => {
+      const rem = Math.max(0, Math.floor((earliestExpiry - Date.now()) / 1000));
+      setCountdownSec(rem);
+    };
+    update();
+    const timer = setInterval(update, 1000);
+    return () => clearInterval(timer);
+  }, [earliestExpiry]);
+
+  const mySelectedSeatIds = useMemo(
+    () => myLockedSeats.map((l) => l.seatId),
+    [myLockedSeats]
+  );
+
+  const otherReservedSeatIds = useMemo(
+    () => otherLockedSeats.map((l) => l.seatId),
+    [otherLockedSeats]
+  );
+
+  const selectedSeatObjects = useMemo(() => {
+    if (!auditorium) return [];
+    const set = new Set(mySelectedSeatIds);
+    return auditorium.seats.filter((s) => set.has(s.id));
+  }, [auditorium, mySelectedSeatIds]);
+
+  const ticketSubtotalNpr = useMemo(
+    () => selectedSeatObjects.reduce((sum, s) => sum + s.priceNpr, 0),
+    [selectedSeatObjects]
+  );
+
+  const foodSubtotalNpr = useMemo(() => {
+    return Object.entries(foodCart).reduce((sum, [id, qty]) => {
+      const item = foodItems.find((f) => f.id === id);
+      return sum + (item ? item.priceNpr * qty : 0);
+    }, 0);
+  }, [foodCart, foodItems]);
+
+  const discountNpr = appliedCoupon?.discountNpr || 0;
+  const convenienceFeeNpr = selectedSeatObjects.length * settings.convenienceFeePerTicketNpr;
+  const taxableBase = Math.max(0, ticketSubtotalNpr + foodSubtotalNpr - discountNpr);
+  const vatNpr = Math.round((taxableBase * settings.taxRatePercent) / 100);
+  const taxesAndFeesNpr = vatNpr + convenienceFeeNpr;
+  const grandTotalNpr = taxableBase + taxesAndFeesNpr;
+
+  const handleSwitchShow = (nextShowId: string) => {
+    if (nextShowId === activeShowId) return;
+    setConfirmedBooking(null);
+    setAppliedCoupon(null);
+    setActiveShowId(nextShowId);
+    if (!isHomePage) {
+      navigate(`/book/${encodeURIComponent(nextShowId)}`);
+    }
+  };
+
+  const handleAddSeatToCart = async (seat: AuditoriumSeatConfig) => {
+    if (!mySelectedSeatIds.includes(seat.id)) {
+      await toggleSeatLock(seat.id);
+    }
+  };
+
+  const handleRemoveSeatFromCart = async (seat: AuditoriumSeatConfig) => {
+    if (mySelectedSeatIds.includes(seat.id)) {
+      await toggleSeatLock(seat.id);
+    }
+  };
+
+  const handleToggleSeat2D = async (seat: AuditoriumSeatConfig) => {
+    await toggleSeatLock(seat.id);
+  };
+
+  const handlePickBestSeat2D = async () => {
+    if (!auditorium) return;
+    const unavailable = new Set<string>([
+      ...bookedSeats,
+      ...otherReservedSeatIds,
+      ...mySelectedSeatIds,
+    ]);
+    const recIds = getTopRecommendedSeatIds(auditorium.seats, auditorium.dimensions, unavailable, 1);
+    const firstRecId = Array.from(recIds)[0];
+    if (firstRecId) {
+      await toggleSeatLock(firstRecId);
+    } else {
+      setLockError('All top-rated seats are currently occupied.');
+    }
+  };
+
+  const handleApplyCoupon = async () => {
+    setCouponError(null);
+    if (!couponInput.trim()) return;
+    const resp = await fetch('/api/coupons/validate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        code: couponInput.trim(),
+        subtotalNpr: ticketSubtotalNpr + foodSubtotalNpr,
+      }),
+    });
+    const data = await resp.json();
+    if (data.valid) {
+      setAppliedCoupon({
+        code: data.coupon.code,
+        discountNpr: data.discountNpr,
+        message: data.message,
+      });
+    } else {
+      setAppliedCoupon(null);
+      setCouponError(data.message || 'Invalid coupon.');
+    }
+  };
+
+  const handleCompleteBooking = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!show || selectedSeatObjects.length === 0) return;
+    setCheckoutError(null);
+    setSubmitting(true);
+
+    try {
+      const foodCartArr = Object.entries(foodCart).map(([foodItemId, quantity]) => ({
+        foodItemId,
+        quantity,
+      }));
+
+      const initResp = await fetch('/api/payments/initiate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          showId: show.id,
+          seatIds: mySelectedSeatIds,
+          foodCart: foodCartArr,
+          couponCode: appliedCoupon?.code,
+          method: paymentMethod,
+        }),
+      });
+      const initData = await initResp.json();
+      if (!initResp.ok) {
+        throw new Error(initData.error || 'Could not initiate payment.');
+      }
+
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (user) {
+        headers.Authorization = `Bearer ${await user.getIdToken()}`;
+      }
+      const bookResp = await fetch('/api/bookings', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          userId: user?.uid || sessionId,
+          sessionId,
+          customerName,
+          customerEmail,
+          customerPhone,
+          showId: show.id,
+          seatIds: mySelectedSeatIds,
+          foodCart: foodCartArr,
+          couponCode: appliedCoupon?.code,
+          paymentMethod,
+          bookingRef: initData.bookingRef,
+          providerToken: initData.sandboxToken,
+        }),
+      });
+      const bookData = await bookResp.json();
+      if (!bookResp.ok) {
+        throw new Error(bookData.error || 'Booking confirmation failed.');
+      }
+
+      const booking: Booking = bookData.booking;
+      setConfirmedBooking(booking);
+      setCheckoutOpen(false);
+
+      try {
+        const key = 'cineverse_recent_bookings';
+        const existing = JSON.parse(localStorage.getItem(key) || '[]') as string[];
+        localStorage.setItem(key, JSON.stringify([booking.bookingCode, ...existing].slice(0, 20)));
+      } catch {
+        // ignore storage errors
+      }
+
+      if (user && user.emailVerified) {
+        try {
+          await setDoc(doc(db, 'bookings', booking.id), {
+            id: booking.id,
+            bookingCode: booking.bookingCode,
+            qrPayload: booking.qrPayload,
+            userId: user.uid,
+            movieTitle: booking.movieTitle,
+            cinemaName: booking.cinemaName,
+            auditoriumName: booking.auditoriumName,
+            date: booking.date,
+            startTime: booking.startTime,
+            seatLabels: booking.seats.map((s) => s.seatId),
+            grandTotalNpr: booking.grandTotalNpr,
+            paymentMethod: booking.paymentMethod,
+            status: booking.status,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        } catch (err) {
+          handleFirestoreError(err, OperationType.WRITE, `bookings/${booking.id}`);
+        }
+      }
+    } catch (err) {
+      setCheckoutError(err instanceof Error ? err.message : 'Checkout error.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  if (loading && (!show || !movie || !cinema || !auditorium)) {
+    return (
+      <div className="flex h-screen w-screen items-center justify-center bg-[#07080d] text-sm text-slate-300">
+        Entering Phidim Cinema Hall...
+      </div>
+    );
+  }
+
+  if (!show || !movie || !cinema || !auditorium) {
+    return (
+      <div className="mx-auto max-w-3xl px-4 py-20 text-center">
+        <h1 className="font-display text-2xl font-bold text-white">Showtime Not Found</h1>
+        <Link to="/movies" className="mt-4 inline-block text-sm text-[#2ee57b] hover:underline">
+          Browse Movies
+        </Link>
+      </div>
+    );
+  }
+
+  const mm = String(Math.floor(countdownSec / 60)).padStart(2, '0');
+  const ss = String(countdownSec % 60).padStart(2, '0');
+  const countdownLabel = countdownSec > 0 ? `${mm}:${ss}` : null;
+
+  if (confirmedBooking) {
+    return (
+      <div className="min-h-screen bg-[#07080d] px-4 py-10 sm:px-6">
+        <div className="mx-auto max-w-3xl space-y-6">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <button
+              type="button"
+              onClick={() => {
+                setConfirmedBooking(null);
+                setDrawerTab('cart');
+              }}
+              className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-300 hover:text-white"
+            >
+              <ArrowLeft className="h-4 w-4" /> Return to 3D Cinema Hall
+            </button>
+            <Link to="/my-tickets" className="text-xs font-medium text-[#2ee57b] hover:underline">
+              Open My Tickets
+            </Link>
+          </div>
+
+          <div className="flex items-center gap-3 rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-4 text-sm text-emerald-200">
+            <CheckCircle2 className="h-5 w-5 shrink-0 text-emerald-400" />
+            <div>
+              <strong>Booking Confirmed!</strong> Your QR ticket pass is ready below and saved to{' '}
+              <Link to="/my-tickets" className="underline">
+                My Tickets
+              </Link>
+              .
+            </div>
+          </div>
+          <DigitalTicketCard booking={confirmedBooking} />
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="relative min-h-screen w-full bg-[#07080d]">
+      {lockError && (
+        <div className="fixed top-4 right-3 left-3 z-40 mx-auto flex max-w-md items-center justify-between gap-3 rounded-lg border border-amber-400/50 bg-black/85 px-4 py-2.5 text-xs text-amber-200 shadow-xl backdrop-blur-md sm:right-auto sm:left-1/2 sm:-translate-x-1/2">
+          <div className="flex items-center gap-2">
+            <AlertCircle className="h-4 w-4 shrink-0" />
+            <span>{lockError}</span>
+          </div>
+          <button type="button" onClick={() => setLockError(null)} className="shrink-0 underline">
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {viewMode === '3d' ? (
+        <Suspense
+          fallback={
+            <div className="flex h-screen w-screen items-center justify-center bg-[#07080d] text-sm text-slate-300">
+              Loading Phidim Cinema Hall...
+            </div>
+          }
+        >
+          <LazyCinemaCanvas
+            isHomePage={isHomePage}
+            auditorium={auditorium}
+            movie={movie}
+            show={show}
+            allMovies={allMovies.length > 0 ? allMovies : [movie]}
+            allShows={allShows.length > 0 ? allShows : [show]}
+            allCinemas={allCinemas.length > 0 ? allCinemas : [cinema]}
+            cinemaName={cinema.name}
+            showDate={show.date}
+            showTime={show.startTime}
+            format={show.format}
+            bookedSeats={bookedSeats}
+            mySelectedSeats={mySelectedSeatIds}
+            otherReservedSeats={otherReservedSeatIds}
+            countdownLabel={countdownLabel}
+            onSwitchShow={handleSwitchShow}
+            onAddSeatToCart={handleAddSeatToCart}
+            onRemoveSeatFromCart={handleRemoveSeatFromCart}
+            onOpenCheckout={() => {
+              setDrawerTab('cart');
+              setCheckoutOpen(true);
+            }}
+            onBack={() => navigate(`/movies/${movie.slug}`)}
+            onFallbackTo2D={() => setViewMode('2d')}
+          />
+        </Suspense>
+      ) : (
+        <div className="mx-auto max-w-6xl px-3 py-5 sm:px-6 sm:py-6">
+          <div className="mb-5 flex flex-col gap-3 border-b border-white/10 pb-4 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:gap-4">
+            <div className="flex flex-wrap items-center gap-3">
+              <button
+                type="button"
+                onClick={() => setViewMode('3d')}
+                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-white/20 bg-white/5 px-3 py-2 text-xs font-medium text-white hover:bg-white/10"
+              >
+                <Eye className="h-4 w-4" />
+                <span className="sm:hidden">3D Hall</span>
+                <span className="hidden sm:inline">Back to Full-Screen 3D Hall</span>
+              </button>
+              <div className="min-w-0">
+                <h1 className="truncate font-display text-base font-bold text-white sm:text-lg">{movie.title}</h1>
+                <div className="truncate text-xs text-slate-400">
+                  {cinema.name} · {auditorium.name} · {show.date} {show.startTime}
+                </div>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={handlePickBestSeat2D}
+                className="inline-flex min-h-[38px] flex-1 items-center justify-center gap-1.5 rounded-lg border border-white/25 bg-white/10 px-3 py-2 text-xs font-medium text-white hover:bg-white/15 sm:flex-none"
+              >
+                <Sparkles className="h-3.5 w-3.5" /> Pick Best Seat
+              </button>
+              <button
+                type="button"
+                onClick={() => setCheckoutOpen(true)}
+                className="min-h-[38px] flex-1 rounded-lg bg-[#2ee57b] px-4 py-2 text-xs font-bold text-slate-950 hover:bg-[#46ee8c] sm:flex-none"
+              >
+                Your Tickets ({mySelectedSeatIds.length})
+              </button>
+            </div>
+          </div>
+
+          <SeatMap2D
+            auditorium={auditorium}
+            bookedSeats={bookedSeats}
+            mySelectedSeats={mySelectedSeatIds}
+            otherReservedSeats={otherReservedSeatIds}
+            onToggleSeat={handleToggleSeat2D}
+          />
+        </div>
+      )}
+
+      {/* HIGH-TRANSPARENCY FLOATING CART, SNACKS & CHECKOUT POPUP */}
+      {checkoutOpen && (
+        <div className="fixed inset-0 z-30 flex items-end justify-center bg-black/50 p-0 backdrop-blur-[2px] sm:items-center sm:justify-end sm:p-6">
+          <div className="flex max-h-[92dvh] w-full max-w-xl flex-col overflow-hidden rounded-t-2xl border border-white/35 bg-black/68 text-white shadow-2xl backdrop-blur-md sm:max-h-[calc(100dvh-48px)] sm:rounded-lg">
+            <div className="flex items-center justify-between gap-3 border-b border-white/15 px-4 py-3.5 sm:px-5 sm:py-4">
+              <div className="min-w-0">
+                <div className="truncate text-[11px] font-medium tracking-wider text-white/65 uppercase">
+                  {movie.title} · {show.date} {show.startTime}
+                </div>
+                <h2 className="font-display text-base font-bold text-white sm:text-lg">
+                  Your Tickets & Checkout
+                </h2>
+              </div>
+
+              <div className="flex shrink-0 items-center gap-2 sm:gap-3">
+                {countdownLabel && (
+                  <span className="inline-flex items-center gap-1 rounded border border-[#2ee57b]/40 bg-[#2ee57b]/15 px-2 py-1 font-mono-num text-[11px] font-semibold text-[#2ee57b] sm:px-2.5">
+                    <Clock className="h-3 w-3" /> {countdownLabel}
+                  </span>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setCheckoutOpen(false)}
+                  className="flex h-8 w-8 items-center justify-center rounded border border-white/25 text-white/80 hover:bg-white/15 hover:text-white"
+                  aria-label="Close checkout popup"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+
+            <div className="flex overflow-x-auto border-b border-white/15 px-4 pt-2 sm:px-5">
+              {[
+                { id: 'cart', label: `1. Seats (${selectedSeatObjects.length})` },
+                { id: 'food', label: '2. Snacks & Drinks' },
+                { id: 'payment', label: '3. Checkout & Pay' },
+              ].map((t) => {
+                const disabled = t.id !== 'cart' && selectedSeatObjects.length === 0;
+                return (
+                  <button
+                    key={t.id}
+                    type="button"
+                    disabled={disabled}
+                    onClick={() => setDrawerTab(t.id as DrawerTab)}
+                    className={`shrink-0 border-b-2 px-3 py-2 text-xs font-semibold whitespace-nowrap transition-colors disabled:opacity-40 ${
+                      drawerTab === t.id
+                        ? 'border-[#2ee57b] text-[#2ee57b]'
+                        : 'border-transparent text-white/65 hover:text-white'
+                    }`}
+                  >
+                    {t.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-4 sm:p-5">
+              {drawerTab === 'cart' && (
+                <div className="space-y-4">
+                  <div className="flex items-center justify-between text-xs text-white/75">
+                    <span>
+                      {cinema.name} · {auditorium.name}
+                    </span>
+                    <span className="inline-flex items-center gap-1">
+                      <Wifi className={`h-3.5 w-3.5 ${connected ? 'text-[#2ee57b]' : 'text-white/40'}`} />
+                      {connected ? 'Live Sync' : 'Connecting'}
+                    </span>
+                  </div>
+
+                  {selectedSeatObjects.length === 0 ? (
+                    <div className="rounded border border-white/20 bg-white/5 p-6 text-center">
+                      <p className="text-sm font-medium text-white">Your ticket cart is empty</p>
+                      <p className="mt-1 text-xs text-white/65">
+                        Click any seat in the 3D movie hall to preview the screen & trailer and tap Add to Cart.
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => setCheckoutOpen(false)}
+                        className="mt-4 rounded bg-[#2ee57b] px-4 py-2 text-xs font-bold text-slate-950"
+                      >
+                        Explore 3D Hall Seats
+                      </button>
+                    </div>
+                  ) : (
+                    <>
+                      <div className="space-y-2">
+                        {selectedSeatObjects.map((seat) => (
+                          <div
+                            key={seat.id}
+                            className="flex items-center justify-between rounded border border-white/20 bg-white/5 px-3.5 py-2.5 text-xs"
+                          >
+                            <div>
+                              <div className="font-display text-sm font-bold text-white">
+                                SEAT {seat.id}
+                              </div>
+                              <div className="text-[11px] text-white/70">
+                                Row {seat.rowLabel} · {seat.category}
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-3">
+                              <span className="font-mono-num text-sm font-semibold text-white">
+                                NPR {seat.priceNpr}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => handleRemoveSeatFromCart(seat)}
+                                className="rounded p-1 text-white/60 hover:bg-red-500/20 hover:text-red-300"
+                                aria-label={`Remove seat ${seat.id}`}
+                              >
+                                <Trash2 className="h-4 w-4" />
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+
+                      <div className="flex gap-2 pt-2">
+                        <input
+                          type="text"
+                          value={couponInput}
+                          onChange={(e) => setCouponInput(e.target.value)}
+                          placeholder="Promo code (e.g. PHIDIM15)"
+                          className="min-w-0 flex-1 rounded border border-white/25 bg-black/40 px-3 py-2 text-xs text-white placeholder:text-white/45 focus:border-[#2ee57b] focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          onClick={handleApplyCoupon}
+                          className="rounded border border-white/35 bg-white/10 px-4 py-2 text-xs font-semibold text-white hover:bg-white/20"
+                        >
+                          Apply
+                        </button>
+                      </div>
+                      {appliedCoupon && (
+                        <div className="text-xs text-[#2ee57b]">
+                          {appliedCoupon.message} (−NPR {appliedCoupon.discountNpr})
+                        </div>
+                      )}
+                      {couponError && <div className="text-xs text-red-300">{couponError}</div>}
+                    </>
+                  )}
+                </div>
+              )}
+
+              {drawerTab === 'food' && (
+                <FoodSelector foodItems={foodItems} cart={foodCart} onChangeCart={setFoodCart} />
+              )}
+
+              {drawerTab === 'payment' && (
+                <form id="overlay-checkout-form" onSubmit={handleCompleteBooking} className="space-y-4">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold text-white/85">Guest Information</span>
+                    {!user && (
+                      <button
+                        type="button"
+                        onClick={() => setAuthModalOpen(true)}
+                        className="text-xs font-medium text-[#2ee57b] hover:underline"
+                      >
+                        Sign in for faster checkout
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                    <input
+                      type="text"
+                      required
+                      value={customerName}
+                      onChange={(e) => setCustomerName(e.target.value)}
+                      placeholder="Full Name"
+                      className="rounded border border-white/25 bg-black/40 px-3 py-2 text-xs text-white placeholder:text-white/45 focus:border-[#2ee57b] focus:outline-none"
+                    />
+                    <input
+                      type="email"
+                      required
+                      value={customerEmail}
+                      onChange={(e) => setCustomerEmail(e.target.value)}
+                      placeholder="Email Address"
+                      className="rounded border border-white/25 bg-black/40 px-3 py-2 text-xs text-white placeholder:text-white/45 focus:border-[#2ee57b] focus:outline-none"
+                    />
+                    <input
+                      type="tel"
+                      required
+                      value={customerPhone}
+                      onChange={(e) => setCustomerPhone(e.target.value)}
+                      placeholder="+977 98XXXXXXXX"
+                      className="rounded border border-white/25 bg-black/40 px-3 py-2 text-xs text-white placeholder:text-white/45 focus:border-[#2ee57b] focus:outline-none"
+                    />
+                  </div>
+
+                  <div className="border-t border-white/15 pt-3">
+                    <div className="mb-2 flex items-center justify-between">
+                      <span className="flex items-center gap-1.5 text-xs font-semibold text-white">
+                        <CreditCard className="h-3.5 w-3.5 text-[#2ee57b]" /> Payment Method
+                      </span>
+                      <span className="inline-flex items-center gap-1 text-[11px] text-white/70">
+                        <ShieldCheck className="h-3.5 w-3.5 text-[#2ee57b]" /> Server-Verified
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2.5">
+                      {(['esewa', 'cash'] as PaymentMethod[]).map((method) => {
+                        const cap = paymentCaps?.[method];
+                        if (cap && !cap.enabled) return null;
+                        const label =
+                          cap?.label ||
+                          (method === 'esewa' ? 'eSewa Wallet' : 'Cash at Counter');
+                        const isSandbox = cap?.mode === 'sandbox' && method !== 'cash';
+                        return (
+                          <button
+                            key={method}
+                            type="button"
+                            onClick={() => setPaymentMethod(method)}
+                            className={`flex flex-col items-start rounded border p-3 text-left transition-colors ${
+                              paymentMethod === method
+                                ? 'border-[#2ee57b] bg-[#2ee57b]/15'
+                                : 'border-white/20 bg-white/5 hover:border-white/40'
+                            }`}
+                          >
+                            <span className="text-xs font-semibold text-white">{label}</span>
+                            <span className="mt-0.5 text-[10px] text-white/65">
+                              {isSandbox ? 'Sandbox Demo Mode' : cap?.region || 'Live'}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {paymentMethod !== 'cash' && paymentCaps?.[paymentMethod]?.mode === 'sandbox' && (
+                      <div className="mt-2.5 rounded border border-amber-400/35 bg-amber-500/15 p-2.5 text-[11px] text-amber-200">
+                        Sandbox / Demo Payment Mode: no real funds are charged until merchant keys are configured.
+                      </div>
+                    )}
+                  </div>
+
+                  {checkoutError && (
+                    <div className="rounded border border-red-400/40 bg-red-500/15 p-2.5 text-xs text-red-200">
+                      {checkoutError}
+                    </div>
+                  )}
+                </form>
+              )}
+            </div>
+
+            {selectedSeatObjects.length > 0 && (
+              <div className="border-t border-white/15 bg-black/45 px-4 py-3.5 sm:px-5 sm:py-4">
+                <div className="mb-3 space-y-1 text-xs">
+                  <div className="flex justify-between text-white/70">
+                    <span>Tickets ({selectedSeatObjects.length}) + Snacks</span>
+                    <span className="font-mono-num text-white">
+                      NPR {ticketSubtotalNpr + foodSubtotalNpr}
+                    </span>
+                  </div>
+                  {discountNpr > 0 && (
+                    <div className="flex justify-between text-[#2ee57b]">
+                      <span>Promo Discount</span>
+                      <span className="font-mono-num">−NPR {discountNpr}</span>
+                    </div>
+                  )}
+                  <div className="flex justify-between text-white/70">
+                    <span>VAT ({settings.taxRatePercent}%) & Fees</span>
+                    <span className="font-mono-num">NPR {taxesAndFeesNpr}</span>
+                  </div>
+                  <div className="flex justify-between border-t border-white/15 pt-2 text-sm font-bold text-white">
+                    <span>Grand Total</span>
+                    <span className="font-mono-num text-[#2ee57b]">NPR {grandTotalNpr}</span>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2.5">
+                  {drawerTab === 'cart' && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => setDrawerTab('food')}
+                        className="inline-flex items-center gap-1.5 rounded border border-white/40 px-4 py-2.5 text-xs font-semibold text-white hover:bg-white/15"
+                      >
+                        <Popcorn className="h-3.5 w-3.5" /> Add Snacks
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setDrawerTab('payment')}
+                        className="flex-1 rounded bg-[#2ee57b] py-2.5 text-xs font-bold tracking-wider text-slate-950 uppercase hover:bg-[#46ee8c]"
+                      >
+                        Proceed to Checkout
+                      </button>
+                    </>
+                  )}
+                  {drawerTab === 'food' && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => setDrawerTab('cart')}
+                        className="rounded border border-white/40 px-4 py-2.5 text-xs font-semibold text-white hover:bg-white/15"
+                      >
+                        Back
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setDrawerTab('payment')}
+                        className="flex-1 rounded bg-[#2ee57b] py-2.5 text-xs font-bold tracking-wider text-slate-950 uppercase hover:bg-[#46ee8c]"
+                      >
+                        Continue to Pay · NPR {grandTotalNpr}
+                      </button>
+                    </>
+                  )}
+                  {drawerTab === 'payment' && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => setDrawerTab('food')}
+                        className="rounded border border-white/40 px-4 py-2.5 text-xs font-semibold text-white hover:bg-white/15"
+                      >
+                        Back
+                      </button>
+                      <button
+                        type="submit"
+                        form="overlay-checkout-form"
+                        disabled={submitting}
+                        className="flex-1 rounded bg-[#2ee57b] py-2.5 text-xs font-bold tracking-wider text-slate-950 uppercase hover:bg-[#46ee8c] disabled:opacity-50"
+                      >
+                        {submitting ? 'Confirming...' : `Confirm & Pay NPR ${grandTotalNpr}`}
+                      </button>
+                    </>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

@@ -1,0 +1,86 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Public/owner user profile for Cineverse 3D.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "email": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "role": { "type": "string", "enum": ["user", "admin"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "email", "role", "createdAt", "updatedAt"]
+    },
+    "UserBooking": {
+      "title": "UserBooking",
+      "description": "Persisted digital movie ticket and food order synced for the authenticated user.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "bookingCode": { "type": "string", "minLength": 4, "maxLength": 64 },
+        "qrPayload": { "type": "string", "minLength": 8, "maxLength": 200 },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "movieTitle": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "cinemaName": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "auditoriumName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "date": { "type": "string", "minLength": 8, "maxLength": 32 },
+        "startTime": { "type": "string", "minLength": 3, "maxLength": 16 },
+        "seatLabels": { "type": "array" },
+        "grandTotalNpr": { "type": "number" },
+        "paymentMethod": { "type": "string", "enum": ["esewa", "cash"] },
+        "status": { "type": "string", "enum": ["confirmed", "cancelled", "checked_in"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "bookingCode",
+        "qrPayload",
+        "userId",
+        "movieTitle",
+        "cinemaName",
+        "auditoriumName",
+        "date",
+        "startTime",
+        "seatLabels",
+        "grandTotalNpr",
+        "paymentMethod",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "MovieReview": {
+      "title": "MovieReview",
+      "description": "Verified user review for a movie.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "movieId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "userName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "rating": { "type": "number" },
+        "comment": { "type": "string", "minLength": 1, "maxLength": 1000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "movieId", "userId", "userName", "rating", "comment", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Owner-isolated user profiles."
+    },
+    "/bookings/{bookingId}": {
+      "schema": { "$ref": "#/entities/UserBooking" },
+      "description": "User ticket records synced to Firestore."
+    },
+    "/reviews/{reviewId}": {
+      "schema": { "$ref": "#/entities/MovieReview" },
+      "description": "Publicly readable verified movie reviews."
+    }
+  }
+}
