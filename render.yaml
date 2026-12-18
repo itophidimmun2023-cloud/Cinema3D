@@ -25,6 +25,8 @@ services:
         sync: false
       - key: ESEWA_MODE
         value: live
+      - key: ESEWA_ALLOW_TEST_MODE_IN_PRODUCTION
+        value: "false"
       - key: KHALTI_SECRET_KEY
         sync: false
       - key: KHALTI_MODE

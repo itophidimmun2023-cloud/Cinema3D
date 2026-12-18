@@ -9,6 +9,7 @@ import { fileURLToPath, pathToFileURL } from 'url';
 import { getFirebaseAdminAuth, verifyFirebaseIdToken } from './firebaseAuth.js';
 import {
   createEsewaSignature,
+  getEsewaFormUrl,
   getPaymentCapabilities,
   initiateKhaltiPayment,
   verifyPaymentWithProvider,
@@ -424,11 +425,18 @@ export async function createBackendApp() {
           const merchant = process.env.ESEWA_MERCHANT_CODE;
           const secret = process.env.ESEWA_SECRET_KEY;
           const amount = String(totals.grandTotalNpr);
-          paymentUrl =
-            process.env.ESEWA_FORM_URL ||
-            (process.env.ESEWA_MODE === 'sandbox'
-              ? 'https://rc-epay.esewa.com.np/api/epay/main/v2/form'
-              : 'https://epay.esewa.com.np/api/epay/main/v2/form');
+          paymentUrl = getEsewaFormUrl(selectedCap.mode);
+          const isTestGateway =
+            new URL(paymentUrl).hostname === 'rc-epay.esewa.com.np';
+          if (selectedCap.mode === 'test' && !isTestGateway) {
+            throw new Error('eSewa test mode must use the rc-epay test form URL.');
+          }
+          if (selectedCap.mode === 'live' && isTestGateway) {
+            throw new Error('The eSewa test URL cannot be used with live merchant credentials.');
+          }
+          if (selectedCap.mode === 'live' && merchant === 'EPAYTEST') {
+            throw new Error('EPAYTEST is a sandbox merchant code. Set ESEWA_MODE=sandbox for testing.');
+          }
           paymentFields = {
             amount,
             tax_amount: '0',

@@ -164,7 +164,7 @@ const PaymentSchema = new Schema(
     bookingId: { type: String, required: true, index: true },
     userId: { type: String, required: true },
     method: { type: String, enum: ['esewa', 'khalti', 'cash'], required: true },
-    mode: { type: String, enum: ['live', 'sandbox', 'manual'], required: true },
+    mode: { type: String, enum: ['live', 'test', 'sandbox', 'manual'], required: true },
     amountNpr: { type: Number, required: true },
     transactionId: { type: String, required: true, unique: true },
     status: {
@@ -221,7 +221,7 @@ const BookingSchema = new Schema(
     grandTotalNpr: Number,
     couponCode: String,
     paymentMethod: { type: String, enum: ['esewa', 'khalti', 'cash'] },
-    paymentMode: { type: String, enum: ['live', 'sandbox', 'manual'] },
+    paymentMode: { type: String, enum: ['live', 'test', 'sandbox', 'manual'] },
     paymentStatus: {
       type: String,
       enum: ['verified', 'pending', 'pending_cash', 'refunded', 'cancelled', 'failed'],

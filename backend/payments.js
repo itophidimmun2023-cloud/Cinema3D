@@ -1,11 +1,22 @@
 import crypto from 'crypto';
 
-const isEsewaLive = () =>
-  Boolean(
-    process.env.ESEWA_SECRET_KEY &&
-      process.env.ESEWA_MERCHANT_CODE &&
-      process.env.ESEWA_MODE !== 'sandbox'
-  );
+const hasEsewaCredentials = () =>
+  Boolean(process.env.ESEWA_SECRET_KEY && process.env.ESEWA_MERCHANT_CODE);
+export const getEsewaMode = () => {
+  if (!hasEsewaCredentials()) return 'sandbox';
+  return process.env.ESEWA_MODE === 'sandbox' ? 'test' : 'live';
+};
+export const getEsewaFormUrl = (mode = getEsewaMode()) =>
+  process.env.ESEWA_FORM_URL ||
+  process.env.ESEWA_GATEWAY_URL ||
+  (mode === 'test'
+    ? 'https://rc-epay.esewa.com.np/api/epay/main/v2/form'
+    : 'https://epay.esewa.com.np/api/epay/main/v2/form');
+const getEsewaStatusUrl = (mode) =>
+  process.env.ESEWA_STATUS_URL ||
+  (mode === 'test'
+    ? 'https://rc.esewa.com.np/api/epay/transaction/status/'
+    : 'https://epay.esewa.com.np/api/epay/transaction/status/');
 const isKhaltiLive = () =>
   Boolean(process.env.KHALTI_SECRET_KEY && process.env.KHALTI_MODE !== 'sandbox');
 const getKhaltiApiBase = () =>
@@ -15,9 +26,15 @@ const getKhaltiApiBase = () =>
     : 'https://a.khalti.com/api/v2/epayment');
 
 export function getPaymentCapabilities(settings = {}) {
-  const esewaEnabled =
-    settings.esewaEnabled !== false &&
-    (isEsewaLive() || process.env.NODE_ENV !== 'production');
+  const esewaMode = getEsewaMode();
+  const productionAllowsEsewaTest =
+    process.env.ESEWA_ALLOW_TEST_MODE_IN_PRODUCTION === 'true';
+  const esewaEnabled = settings.esewaEnabled !== false && (
+    esewaMode === 'live' ||
+    (esewaMode === 'test' &&
+      (process.env.NODE_ENV !== 'production' || productionAllowsEsewaTest)) ||
+    (esewaMode === 'sandbox' && process.env.NODE_ENV !== 'production')
+  );
   const khaltiEnabled =
     settings.khaltiEnabled !== false &&
     (isKhaltiLive() || process.env.NODE_ENV !== 'production');
@@ -25,7 +42,7 @@ export function getPaymentCapabilities(settings = {}) {
   return {
     esewa: {
       enabled: esewaEnabled,
-      mode: isEsewaLive() ? 'live' : 'sandbox',
+      mode: esewaMode,
       label: 'eSewa',
       region: 'Nepal',
     },
@@ -102,7 +119,7 @@ export async function verifyPaymentWithProvider(input) {
   if (method === 'esewa' && esewaEnabled === false) {
     return {
       verified: false,
-      mode: isEsewaLive() ? 'live' : 'sandbox',
+      mode: getEsewaMode(),
       status: 'failed',
       transactionId: '',
       error: 'eSewa is currently disabled by cinema administration.',
@@ -121,11 +138,12 @@ export async function verifyPaymentWithProvider(input) {
   if (method === 'esewa') {
     const secret = process.env.ESEWA_SECRET_KEY;
     const merchant = process.env.ESEWA_MERCHANT_CODE;
-    if (isEsewaLive()) {
+    const esewaMode = getEsewaMode();
+    if (esewaMode === 'live' || esewaMode === 'test') {
       if (!esewaData) {
         return {
           verified: false,
-          mode: 'live',
+          mode: esewaMode,
           status: 'failed',
           transactionId: '',
           error: 'The eSewa payment response is missing.',
@@ -140,17 +158,13 @@ export async function verifyPaymentWithProvider(input) {
         ) {
           return {
             verified: false,
-            mode: 'live',
+            mode: esewaMode,
             status: 'failed',
             transactionId: '',
             error: 'The eSewa response does not match this booking.',
           };
         }
-        const statusBase =
-          process.env.ESEWA_STATUS_URL ||
-          (process.env.ESEWA_MODE === 'sandbox'
-            ? 'https://rc-epay.esewa.com.np/api/epay/transaction/status/'
-            : 'https://epay.esewa.com.np/api/epay/transaction/status/');
+        const statusBase = getEsewaStatusUrl(esewaMode);
         const statusUrl = new URL(statusBase);
         statusUrl.searchParams.set('product_code', merchant);
         statusUrl.searchParams.set('total_amount', String(amountNpr));
@@ -164,7 +178,7 @@ export async function verifyPaymentWithProvider(input) {
         ) {
           return {
             verified: true,
-            mode: 'live',
+            mode: esewaMode,
             status: 'verified',
             transactionId: String(result.ref_id || decoded.transaction_code || bookingRef),
             providerResponse: result,
@@ -172,7 +186,7 @@ export async function verifyPaymentWithProvider(input) {
         }
         return {
           verified: false,
-          mode: 'live',
+          mode: esewaMode,
           status: 'failed',
           transactionId: '',
           providerResponse: result,
@@ -181,7 +195,7 @@ export async function verifyPaymentWithProvider(input) {
       } catch {
         return {
           verified: false,
-          mode: 'live',
+          mode: esewaMode,
           status: 'failed',
           transactionId: '',
           error: 'Unable to verify the eSewa payment response.',

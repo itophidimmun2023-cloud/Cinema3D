@@ -23,3 +23,5 @@ Start the backend from the `backend` directory with `npm start`, then start the 
 The frontend is a static build and reads its API origin at build time. Rebuild and re-upload after changing `VITE_API_BASE_URL`. Render hosts the API and Socket.IO connection; cPanel only hosts the built frontend assets.
 
 Online customer checkout uses eSewa and Khalti. Admin-created manual bookings can also record cash on hand or cash due at the cinema.
+
+To test the real eSewa RC gateway, set `ESEWA_MODE=sandbox`, use eSewa's test merchant credentials, and configure `ESEWA_GATEWAY_URL` (or `ESEWA_FORM_URL`) as `https://rc-epay.esewa.com.np/api/epay/main/v2/form`. The backend uses `https://rc.esewa.com.np/api/epay/transaction/status/` by default for test verification. Render production services keep this mode disabled unless `ESEWA_ALLOW_TEST_MODE_IN_PRODUCTION=true` is explicitly set; enable it only on a controlled test deployment with test data. The ordinary `sandbox` demo mode remains simulated when no eSewa credentials are configured.

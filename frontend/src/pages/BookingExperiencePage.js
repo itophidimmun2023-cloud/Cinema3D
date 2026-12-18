@@ -443,7 +443,7 @@ export const BookingExperiencePage = ({ isHomePage = false }) => {
         paymentMethod,
         bookingRef: initData.bookingRef,
       };
-      if (initData.mode === 'live') {
+      if (initData.mode === 'live' || initData.mode === 'test') {
         sessionStorage.setItem('cineverse_pending_checkout', JSON.stringify(pendingCheckout));
         if (paymentMethod === 'khalti' && initData.paymentUrl) {
           window.location.assign(initData.paymentUrl);
@@ -851,6 +851,7 @@ export const BookingExperiencePage = ({ isHomePage = false }) => {
                         if (!cap?.enabled) return null;
                         const label = cap.label || (method === 'esewa' ? 'eSewa' : 'Khalti');
                         const isSandbox = cap.mode === 'sandbox';
+                        const isTestGateway = cap.mode === 'test';
                         return (
                           <button
                             key={method}
@@ -864,7 +865,11 @@ export const BookingExperiencePage = ({ isHomePage = false }) => {
                           >
                             <span className="text-xs font-semibold text-white">{label}</span>
                             <span className="mt-0.5 text-[10px] text-white/65">
-                              {isSandbox ? 'Sandbox Demo Mode' : cap?.region || 'Live'}
+                              {isTestGateway
+                                ? 'eSewa Test Gateway'
+                                : isSandbox
+                                  ? 'Sandbox Demo Mode'
+                                  : cap?.region || 'Live'}
                             </span>
                           </button>
                         );
@@ -880,6 +885,11 @@ export const BookingExperiencePage = ({ isHomePage = false }) => {
                     {paymentCaps?.[paymentMethod]?.mode === 'sandbox' && (
                       <div className="mt-2.5 rounded border border-amber-400/35 bg-amber-500/15 p-2.5 text-[11px] text-amber-200">
                         Sandbox / Demo Payment Mode: no real funds are charged until merchant keys are configured.
+                      </div>
+                    )}
+                    {paymentCaps?.[paymentMethod]?.mode === 'test' && (
+                      <div className="mt-2.5 rounded border border-amber-400/35 bg-amber-500/15 p-2.5 text-[11px] text-amber-200">
+                        eSewa test gateway: use test credentials only. This will not charge real funds.
                       </div>
                     )}
                   </div>
