@@ -536,14 +536,34 @@ export const BookingExperiencePage = ({ isHomePage = false }) => {
             </Link>
           </div>
 
-          <div className="flex items-center gap-3 rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-4 text-sm text-emerald-200">
-            <CheckCircle2 className="h-5 w-5 shrink-0 text-emerald-400" />
+          <div
+            className={`flex items-center gap-3 rounded-xl border p-4 text-sm ${
+              confirmedBooking.paymentStatus === 'pending_cash'
+                ? 'border-amber-500/30 bg-amber-500/10 text-amber-200'
+                : 'border-emerald-500/30 bg-emerald-500/10 text-emerald-200'
+            }`}
+          >
+            {confirmedBooking.paymentStatus === 'pending_cash' ? (
+              <AlertCircle className="h-5 w-5 shrink-0 text-amber-400" />
+            ) : (
+              <CheckCircle2 className="h-5 w-5 shrink-0 text-emerald-400" />
+            )}
             <div>
-              <strong>Booking Confirmed!</strong> Your QR ticket pass is ready below and saved to{' '}
-              <Link to="/my-tickets" className="underline">
-                My Tickets
-              </Link>
-              .
+              {confirmedBooking.paymentStatus === 'pending_cash' ? (
+                <>
+                  <strong>Reservation saved — payment due at the counter.</strong> Pay at the cinema
+                  before entry; your QR ticket becomes valid after staff confirms payment.{' '}
+                  <Link to="/my-tickets" className="underline">View reservation</Link>.
+                </>
+              ) : (
+                <>
+                  <strong>Booking Confirmed!</strong> Your QR ticket pass is ready below and saved to{' '}
+                  <Link to="/my-tickets" className="underline">
+                    My Tickets
+                  </Link>
+                  .
+                </>
+              )}
             </div>
           </div>
           <DigitalTicketCard booking={confirmedBooking} />
@@ -846,10 +866,12 @@ export const BookingExperiencePage = ({ isHomePage = false }) => {
                     </div>
 
                     <div className="grid grid-cols-2 gap-2.5">
-                      {['esewa', 'khalti'].map((method) => {
+                      {['esewa', 'khalti', 'cash'].map((method) => {
                         const cap = paymentCaps?.[method];
                         if (!cap?.enabled) return null;
-                        const label = cap.label || (method === 'esewa' ? 'eSewa' : 'Khalti');
+                        const label =
+                          cap.label ||
+                          (method === 'esewa' ? 'eSewa' : method === 'khalti' ? 'Khalti' : 'Cash at counter');
                         const isSandbox = cap.mode === 'sandbox';
                         const isTestGateway = cap.mode === 'test';
                         return (
@@ -869,6 +891,8 @@ export const BookingExperiencePage = ({ isHomePage = false }) => {
                                 ? 'eSewa Test Gateway'
                                 : isSandbox
                                   ? 'Sandbox Demo Mode'
+                                  : cap.mode === 'counter'
+                                    ? 'Pay at cinema'
                                   : cap?.region || 'Live'}
                             </span>
                           </button>
@@ -876,7 +900,7 @@ export const BookingExperiencePage = ({ isHomePage = false }) => {
                       })}
                     </div>
                     {paymentCaps &&
-                      !['esewa', 'khalti'].some((method) => paymentCaps[method]?.enabled) && (
+                      !['esewa', 'khalti', 'cash'].some((method) => paymentCaps[method]?.enabled) && (
                         <div className="mt-2.5 rounded border border-red-400/35 bg-red-500/15 p-2.5 text-[11px] text-red-200">
                           eSewa and Khalti are currently unavailable. Please contact the cinema.
                         </div>
@@ -890,6 +914,11 @@ export const BookingExperiencePage = ({ isHomePage = false }) => {
                     {paymentCaps?.[paymentMethod]?.mode === 'test' && (
                       <div className="mt-2.5 rounded border border-amber-400/35 bg-amber-500/15 p-2.5 text-[11px] text-amber-200">
                         eSewa test gateway: use test credentials only. This will not charge real funds.
+                      </div>
+                    )}
+                    {paymentCaps?.[paymentMethod]?.mode === 'counter' && (
+                      <div className="mt-2.5 rounded border border-amber-400/35 bg-amber-500/15 p-2.5 text-[11px] text-amber-200">
+                        Reserve your seats now and pay cash at the cinema counter before the show. Your QR ticket remains pending until staff confirms payment.
                       </div>
                     )}
                   </div>
@@ -984,7 +1013,11 @@ export const BookingExperiencePage = ({ isHomePage = false }) => {
                         }
                         className="flex-1 rounded bg-[#2ee57b] py-2.5 text-xs font-bold tracking-wider text-slate-950 uppercase hover:bg-[#46ee8c] disabled:opacity-50"
                       >
-                        {submitting ? 'Confirming...' : `Confirm & Pay NPR ${grandTotalNpr}`}
+                        {submitting
+                          ? 'Confirming...'
+                          : paymentMethod === 'cash'
+                            ? `Reserve & Pay at Counter · NPR ${grandTotalNpr}`
+                            : `Confirm & Pay NPR ${grandTotalNpr}`}
                       </button>
                     </>
                   )}

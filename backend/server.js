@@ -379,6 +379,16 @@ export async function createBackendApp() {
       }
 
       const bookingRef = `REF-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+      if (selectedCap.mode === 'counter') {
+        res.json({
+          bookingRef,
+          amountNpr: totals.grandTotalNpr,
+          totals,
+          mode: selectedCap.mode,
+        });
+        return;
+      }
+
       let paymentUrl;
       let paymentFields;
       let pidx;
@@ -507,16 +517,28 @@ export async function createBackendApp() {
       );
 
       const capabilities = getPaymentCapabilities(store.getSettings());
-      const verification = await verifyPaymentWithProvider({
-        method: paymentMethod,
-        amountNpr: totals.grandTotalNpr,
-        bookingRef: String(bookingRef || `BK-${Date.now()}`),
-        providerToken: providerToken ? String(providerToken) : undefined,
-        esewaData: esewaData ? String(esewaData) : undefined,
-        esewaEnabled: capabilities.esewa.enabled,
-        khaltiEnabled: capabilities.khalti.enabled,
-        khaltiPidx: khaltiPidx ? String(khaltiPidx) : undefined,
-      });
+      if (paymentMethod === 'cash' && !capabilities.cash.enabled) {
+        res.status(402).json({ error: 'Cash at counter is currently disabled.' });
+        return;
+      }
+      const verification =
+        paymentMethod === 'cash'
+          ? {
+              verified: true,
+              mode: 'counter',
+              status: 'pending_cash',
+              transactionId: `COUNTER-${crypto.randomUUID()}`,
+            }
+          : await verifyPaymentWithProvider({
+              method: paymentMethod,
+              amountNpr: totals.grandTotalNpr,
+              bookingRef: String(bookingRef || `BK-${Date.now()}`),
+              providerToken: providerToken ? String(providerToken) : undefined,
+              esewaData: esewaData ? String(esewaData) : undefined,
+              esewaEnabled: capabilities.esewa.enabled,
+              khaltiEnabled: capabilities.khalti.enabled,
+              khaltiPidx: khaltiPidx ? String(khaltiPidx) : undefined,
+            });
 
       if (!verification.verified) {
         res.status(402).json({ error: verification.error || 'Payment verification failed.' });

@@ -35,6 +35,7 @@ export const AdminDashboardPage = () => {
     seatLockTimeoutSeconds: 300,
     taxRatePercent: 13,
     convenienceFeePerTicketNpr: 35,
+    cashAtCounterEnabled: true,
   });
 
   const [newMovieTitle, setNewMovieTitle] = useState('');
@@ -1516,8 +1517,17 @@ export const AdminDashboardPage = () => {
                 className="h-4 w-4 accent-violet-600"
               />
             </label>
+            <label className="flex items-center justify-between text-sm text-slate-300">
+              <span>Enable cash at counter</span>
+              <input
+                type="checkbox"
+                checked={settings.cashAtCounterEnabled !== false}
+                onChange={(e) => handleSaveSettings({ cashAtCounterEnabled: e.target.checked })}
+                className="h-4 w-4 accent-violet-600"
+              />
+            </label>
             <p className="text-xs text-slate-400">
-              Only eSewa and Khalti are accepted. Live checkout requires each provider's credentials in the backend environment.
+              Cash-at-counter bookings stay pending until cinema staff confirms payment.
             </p>
             <h2 className="border-t border-white/10 pt-4 font-display text-lg font-semibold text-white">
               Checkout & Seat Lock Settings

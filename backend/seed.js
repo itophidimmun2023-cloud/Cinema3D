@@ -513,6 +513,7 @@ export function createSeedData() {
   const settings = {
     esewaEnabled: true,
     khaltiEnabled: true,
+    cashAtCounterEnabled: true,
     seatLockTimeoutSeconds: Number(process.env.SEAT_LOCK_TIMEOUT_SECONDS || 300),
     taxRatePercent: 13,
     convenienceFeePerTicketNpr: 35,

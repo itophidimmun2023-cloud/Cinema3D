@@ -38,6 +38,7 @@ export function getPaymentCapabilities(settings = {}) {
   const khaltiEnabled =
     settings.khaltiEnabled !== false &&
     (isKhaltiLive() || process.env.NODE_ENV !== 'production');
+  const cashAtCounterEnabled = settings.cashAtCounterEnabled !== false;
 
   return {
     esewa: {
@@ -51,6 +52,12 @@ export function getPaymentCapabilities(settings = {}) {
       mode: isKhaltiLive() ? 'live' : 'sandbox',
       label: 'Khalti',
       region: 'Nepal',
+    },
+    cash: {
+      enabled: cashAtCounterEnabled,
+      mode: 'counter',
+      label: 'Cash at counter',
+      region: 'Pay at cinema',
     },
   };
 }
