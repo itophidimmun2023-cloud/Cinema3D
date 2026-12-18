@@ -685,7 +685,7 @@ export const AuditoriumEnvironment = ({
         );
       })}
 
-      {/* Dark Slatted Acoustic Ceiling */}
+      {/* Dark slatted acoustic canopy suspended below the ceiling */}
       <mesh
         position={[0, dimensions.height - 0.45, dimensions.screenZ + 9.5]}
         rotation={[0.04, 0, 0]}
@@ -745,12 +745,6 @@ export const AuditoriumEnvironment = ({
           </mesh>
         </group>
       ))}
-
-      {/* Rear Projection Booth Window */}
-      <mesh position={[0, dimensions.height - 2.0, backWallZ - 0.1]}>
-        <boxGeometry args={[4.0, 1.1, 0.14]} />
-        <meshStandardMaterial color="#0f172a" emissive="#4f46e5" emissiveIntensity={0.25} />
-      </mesh>
 
       {/* Instanced Warm Amber Cinema Aisle Step Lights */}
       <instancedMesh

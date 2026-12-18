@@ -163,11 +163,15 @@ const PaymentSchema = new Schema(
   {
     bookingId: { type: String, required: true, index: true },
     userId: { type: String, required: true },
-    method: { type: String, enum: ['esewa', 'cash'], required: true },
-    mode: { type: String, enum: ['live', 'sandbox'], required: true },
+    method: { type: String, enum: ['esewa', 'khalti', 'cash'], required: true },
+    mode: { type: String, enum: ['live', 'sandbox', 'manual'], required: true },
     amountNpr: { type: Number, required: true },
     transactionId: { type: String, required: true, unique: true },
-    status: { type: String, enum: ['verified', 'pending_cash', 'refunded', 'failed'], required: true },
+    status: {
+      type: String,
+      enum: ['verified', 'pending', 'pending_cash', 'cancelled', 'refunded', 'failed'],
+      required: true,
+    },
     verificationPayload: Schema.Types.Mixed,
   },
   { timestamps: true }
@@ -216,11 +220,18 @@ const BookingSchema = new Schema(
     taxesAndFeesNpr: Number,
     grandTotalNpr: Number,
     couponCode: String,
-    paymentMethod: { type: String, enum: ['esewa', 'cash'] },
-    paymentMode: { type: String, enum: ['live', 'sandbox'] },
-    paymentStatus: { type: String, enum: ['verified', 'pending_cash', 'refunded', 'cancelled'] },
+    paymentMethod: { type: String, enum: ['esewa', 'khalti', 'cash'] },
+    paymentMode: { type: String, enum: ['live', 'sandbox', 'manual'] },
+    paymentStatus: {
+      type: String,
+      enum: ['verified', 'pending', 'pending_cash', 'refunded', 'cancelled', 'failed'],
+    },
     transactionId: String,
-    status: { type: String, enum: ['confirmed', 'cancelled', 'checked_in'], default: 'confirmed' },
+    status: {
+      type: String,
+      enum: ['confirmed', 'pending_payment', 'cancelled', 'checked_in'],
+      default: 'confirmed',
+    },
   },
   { timestamps: true }
 );

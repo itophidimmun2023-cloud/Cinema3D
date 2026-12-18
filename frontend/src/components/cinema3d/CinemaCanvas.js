@@ -253,7 +253,6 @@ export const CinemaCanvas = ({
   };
 
   const handleSeatClick = (seat) => {
-    if (bookedSet.has(seat.id) || otherReservedSet.has(seat.id)) return;
     setFocusedSeat(seat);
     setFilterOpen(false);
     setNavMenuOpen(false);

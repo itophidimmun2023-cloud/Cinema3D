@@ -1,21 +1,39 @@
 import crypto from 'crypto';
 
+const isEsewaLive = () =>
+  Boolean(
+    process.env.ESEWA_SECRET_KEY &&
+      process.env.ESEWA_MERCHANT_CODE &&
+      process.env.ESEWA_MODE !== 'sandbox'
+  );
+const isKhaltiLive = () =>
+  Boolean(process.env.KHALTI_SECRET_KEY && process.env.KHALTI_MODE !== 'sandbox');
+const getKhaltiApiBase = () =>
+  process.env.KHALTI_API_BASE_URL ||
+  (process.env.KHALTI_MODE === 'sandbox'
+    ? 'https://dev.khalti.com/api/v2/epayment'
+    : 'https://a.khalti.com/api/v2/epayment');
+
 export function getPaymentCapabilities(settings = {}) {
-  const cashAtCounterEnabled =
-    typeof settings === 'boolean' ? settings : settings.cashAtCounterEnabled !== false;
-  const esewaEnabled = typeof settings === 'boolean' || settings.esewaEnabled !== false;
+  const esewaEnabled =
+    settings.esewaEnabled !== false &&
+    (isEsewaLive() || process.env.NODE_ENV !== 'production');
+  const khaltiEnabled =
+    settings.khaltiEnabled !== false &&
+    (isKhaltiLive() || process.env.NODE_ENV !== 'production');
+
   return {
     esewa: {
       enabled: esewaEnabled,
-      mode: process.env.ESEWA_SECRET_KEY && process.env.ESEWA_MERCHANT_CODE ? 'live' : 'sandbox',
-      label: 'eSewa Digital Wallet',
-      region: 'Nepal Priority',
+      mode: isEsewaLive() ? 'live' : 'sandbox',
+      label: 'eSewa',
+      region: 'Nepal',
     },
-    cash: {
-      enabled: cashAtCounterEnabled,
-      mode: 'live',
-      label: 'Cash at Counter',
-      region: 'Pay at Cinema Box Office',
+    khalti: {
+      enabled: khaltiEnabled,
+      mode: isKhaltiLive() ? 'live' : 'sandbox',
+      label: 'Khalti',
+      region: 'Nepal',
     },
   };
 }
@@ -25,74 +43,148 @@ export function createEsewaSignature(totalAmount, transactionUuid, productCode, 
   return crypto.createHmac('sha256', secretKey).update(message).digest('base64');
 }
 
+export async function initiateKhaltiPayment({
+  amountNpr,
+  bookingRef,
+  customer,
+  returnUrl,
+  websiteUrl,
+}) {
+  if (!isKhaltiLive()) {
+    throw new Error('Khalti live payment is unavailable until KHALTI_SECRET_KEY is configured.');
+  }
+  const phoneDigits = String(customer.phone).replace(/\D/g, '');
+  const customerPhone =
+    phoneDigits.length === 13 && phoneDigits.startsWith('977')
+      ? phoneDigits.slice(3)
+      : phoneDigits;
+  if (!/^\d{10}$/.test(customerPhone)) {
+    throw new Error('Enter a valid 10-digit Nepal phone number for Khalti checkout.');
+  }
+  const response = await fetch(`${getKhaltiApiBase()}/initiate/`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Key ${process.env.KHALTI_SECRET_KEY}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      return_url: returnUrl,
+      website_url: websiteUrl,
+      amount: Math.round(amountNpr * 100),
+      purchase_order_id: bookingRef,
+      purchase_order_name: `Cinema booking ${bookingRef}`,
+      customer_info: {
+        name: customer.name,
+        email: customer.email,
+        phone: customerPhone,
+      },
+    }),
+  });
+  const result = await response.json().catch(() => ({}));
+  if (!response.ok || !result.pidx || !result.payment_url) {
+    throw new Error(result.detail || 'Khalti could not start the payment.');
+  }
+  return result;
+}
+
 export async function verifyPaymentWithProvider(input) {
-  const { method, amountNpr, bookingRef, providerToken, esewaData, cashEnabled, esewaEnabled } = input;
+  const {
+    method,
+    amountNpr,
+    bookingRef,
+    providerToken,
+    esewaData,
+    khaltiPidx,
+    esewaEnabled,
+    khaltiEnabled,
+  } = input;
 
   if (method === 'esewa' && esewaEnabled === false) {
     return {
       verified: false,
-      mode: 'sandbox',
+      mode: isEsewaLive() ? 'live' : 'sandbox',
       status: 'failed',
       transactionId: '',
-      providerResponse: {},
       error: 'eSewa is currently disabled by cinema administration.',
     };
   }
-
-  if (method === 'cash') {
-    if (!cashEnabled) {
-      return {
-        verified: false,
-        mode: 'live',
-        status: 'pending_cash',
-        transactionId: '',
-        providerResponse: {},
-        error: 'Cash at counter is currently disabled by cinema administration.',
-      };
-    }
+  if (method === 'khalti' && khaltiEnabled === false) {
     return {
-      verified: true,
-      mode: 'live',
-      status: 'pending_cash',
-      transactionId: `CASH-${bookingRef}-${Date.now().toString(36).toUpperCase()}`,
-      providerResponse: { note: 'Payable at box office 20 minutes prior to showtime.' },
+      verified: false,
+      mode: isKhaltiLive() ? 'live' : 'sandbox',
+      status: 'failed',
+      transactionId: '',
+      error: 'Khalti is currently disabled by cinema administration.',
     };
   }
 
   if (method === 'esewa') {
     const secret = process.env.ESEWA_SECRET_KEY;
     const merchant = process.env.ESEWA_MERCHANT_CODE;
-    if (secret && merchant && esewaData) {
+    if (isEsewaLive()) {
+      if (!esewaData) {
+        return {
+          verified: false,
+          mode: 'live',
+          status: 'failed',
+          transactionId: '',
+          error: 'The eSewa payment response is missing.',
+        };
+      }
       try {
         const decoded = JSON.parse(Buffer.from(esewaData, 'base64').toString('utf8'));
-        const statusUrl = `${process.env.ESEWA_STATUS_URL || 'https://rc-epay.esewa.com.np/api/epay/transaction/status/'}?product_code=${encodeURIComponent(merchant)}&total_amount=${encodeURIComponent(String(amountNpr))}&transaction_uuid=${encodeURIComponent(String(decoded.transaction_uuid || bookingRef))}`;
-        const resp = await fetch(statusUrl);
-        const json = await resp.json();
-        if (json.status === 'COMPLETE' && Number(json.total_amount) === Number(amountNpr)) {
+        if (
+          String(decoded.transaction_uuid || '') !== String(bookingRef) ||
+          Number(decoded.total_amount) !== Number(amountNpr) ||
+          String(decoded.product_code || '') !== merchant
+        ) {
+          return {
+            verified: false,
+            mode: 'live',
+            status: 'failed',
+            transactionId: '',
+            error: 'The eSewa response does not match this booking.',
+          };
+        }
+        const statusBase =
+          process.env.ESEWA_STATUS_URL ||
+          (process.env.ESEWA_MODE === 'sandbox'
+            ? 'https://rc-epay.esewa.com.np/api/epay/transaction/status/'
+            : 'https://epay.esewa.com.np/api/epay/transaction/status/');
+        const statusUrl = new URL(statusBase);
+        statusUrl.searchParams.set('product_code', merchant);
+        statusUrl.searchParams.set('total_amount', String(amountNpr));
+        statusUrl.searchParams.set('transaction_uuid', String(bookingRef));
+        const response = await fetch(statusUrl);
+        const result = await response.json().catch(() => ({}));
+        if (
+          response.ok &&
+          result.status === 'COMPLETE' &&
+          Number(result.total_amount) === Number(amountNpr)
+        ) {
           return {
             verified: true,
             mode: 'live',
             status: 'verified',
-            transactionId: String(json.ref_id || decoded.transaction_code || bookingRef),
-            providerResponse: json,
+            transactionId: String(result.ref_id || decoded.transaction_code || bookingRef),
+            providerResponse: result,
           };
         }
         return {
           verified: false,
           mode: 'live',
-          status: 'verified',
+          status: 'failed',
           transactionId: '',
-          providerResponse: json,
-          error: 'eSewa server verification did not return COMPLETE.',
+          providerResponse: result,
+          error: 'eSewa has not confirmed this payment.',
         };
-      } catch (err) {
+      } catch {
         return {
           verified: false,
           mode: 'live',
-          status: 'verified',
+          status: 'failed',
           transactionId: '',
-          providerResponse: {},
-          error: err instanceof Error ? err.message : 'eSewa verification failed',
+          error: 'Unable to verify the eSewa payment response.',
         };
       }
     }
@@ -101,9 +193,8 @@ export async function verifyPaymentWithProvider(input) {
       return {
         verified: false,
         mode: 'sandbox',
-        status: 'verified',
+        status: 'failed',
         transactionId: '',
-        providerResponse: {},
         error: 'Invalid sandbox verification token for eSewa.',
       };
     }
@@ -112,16 +203,87 @@ export async function verifyPaymentWithProvider(input) {
       mode: 'sandbox',
       status: 'verified',
       transactionId: providerToken,
-      providerResponse: { sandbox: true, gateway: 'eSewa Sandbox', verifiedAt: new Date().toISOString() },
+      providerResponse: { sandbox: true, gateway: 'eSewa Sandbox' },
     };
+  }
+
+  if (method === 'khalti') {
+    if (!isKhaltiLive()) {
+      if (!providerToken || !providerToken.startsWith('SANDBOX-KHALTI-')) {
+        return {
+          verified: false,
+          mode: 'sandbox',
+          status: 'failed',
+          transactionId: '',
+          error: 'Invalid sandbox verification token for Khalti.',
+        };
+      }
+      return {
+        verified: true,
+        mode: 'sandbox',
+        status: 'verified',
+        transactionId: providerToken,
+        providerResponse: { sandbox: true, gateway: 'Khalti Sandbox' },
+      };
+    }
+
+    if (!khaltiPidx) {
+      return {
+        verified: false,
+        mode: 'live',
+        status: 'failed',
+        transactionId: '',
+        error: 'Khalti payment reference is missing.',
+      };
+    }
+    try {
+      const response = await fetch(`${getKhaltiApiBase()}/lookup/`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Key ${process.env.KHALTI_SECRET_KEY}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ pidx: khaltiPidx }),
+      });
+      const result = await response.json().catch(() => ({}));
+      const verified =
+        response.ok &&
+        result.status === 'Completed' &&
+        Number(result.total_amount) === Math.round(amountNpr * 100) &&
+        String(result.purchase_order_id || '') === String(bookingRef);
+      if (!verified) {
+        return {
+          verified: false,
+          mode: 'live',
+          status: 'failed',
+          transactionId: '',
+          providerResponse: result,
+          error: 'Khalti has not confirmed the full payment for this booking.',
+        };
+      }
+      return {
+        verified: true,
+        mode: 'live',
+        status: 'verified',
+        transactionId: String(result.transaction_id || khaltiPidx),
+        providerResponse: result,
+      };
+    } catch {
+      return {
+        verified: false,
+        mode: 'live',
+        status: 'failed',
+        transactionId: '',
+        error: 'Unable to verify the Khalti payment.',
+      };
+    }
   }
 
   return {
     verified: false,
     mode: 'sandbox',
-    status: 'verified',
+    status: 'failed',
     transactionId: '',
-    providerResponse: {},
-    error: 'Unsupported payment method.',
+    error: 'Unsupported payment method. Choose eSewa or Khalti.',
   };
 }

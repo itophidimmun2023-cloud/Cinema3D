@@ -13,7 +13,21 @@ services:
         generateValue: true
       - key: FIREBASE_PROJECT_ID
         sync: false
+      - key: FIREBASE_SERVICE_ACCOUNT_JSON
+        sync: false
       - key: MONGODB_URI
         sync: false
       - key: FRONTEND_URL
+        sync: false
+      - key: ESEWA_SECRET_KEY
+        sync: false
+      - key: ESEWA_MERCHANT_CODE
+        sync: false
+      - key: ESEWA_MODE
+        value: live
+      - key: KHALTI_SECRET_KEY
+        sync: false
+      - key: KHALTI_MODE
+        value: live
+      - key: KHALTI_WEBSITE_URL
         sync: false

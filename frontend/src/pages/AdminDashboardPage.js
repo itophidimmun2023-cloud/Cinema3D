@@ -26,8 +26,12 @@ export const AdminDashboardPage = () => {
   const [shows, setShows] = useState([]);
   const [bookings, setBookings] = useState([]);
   const [users, setUsers] = useState([]);
+  const [newUserEmail, setNewUserEmail] = useState('');
+  const [newUserDisplayName, setNewUserDisplayName] = useState('');
+  const [newUserPassword, setNewUserPassword] = useState('');
+  const [newUserRole, setNewUserRole] = useState('user');
+  const [editingUser, setEditingUser] = useState(null);
   const [settings, setSettings] = useState({
-    cashAtCounterEnabled: true,
     seatLockTimeoutSeconds: 300,
     taxRatePercent: 13,
     convenienceFeePerTicketNpr: 35,
@@ -62,8 +66,12 @@ export const AdminDashboardPage = () => {
   const [editingShow, setEditingShow] = useState(null);
 
   const [bookingSearch, setBookingSearch] = useState('');
+  const [showVoidedBookings, setShowVoidedBookings] = useState(false);
   const [manualBookingShowId, setManualBookingShowId] = useState('');
   const [manualBookingSeats, setManualBookingSeats] = useState('');
+  const [manualBookingPaymentMethod, setManualBookingPaymentMethod] = useState('esewa');
+  const [manualBookingPaymentStatus, setManualBookingPaymentStatus] = useState('pending');
+  const [manualBookingStatus, setManualBookingStatus] = useState('pending_payment');
   const [manualCustomerName, setManualCustomerName] = useState('');
   const [manualCustomerEmail, setManualCustomerEmail] = useState('');
   const [manualCustomerPhone, setManualCustomerPhone] = useState('');
@@ -339,18 +347,27 @@ export const AdminDashboardPage = () => {
     }
   };
 
-  const handleRefundBooking = async (id) => {
-    const resp = await fetch(apiUrl(`/api/admin/bookings/${encodeURIComponent(id)}/refund`), {
-      method: 'POST',
-      headers: await getAdminHeaders(),
-    });
-    if (!resp.ok) {
-      const data = await resp.json();
-      flash(data.error || 'Unable to cancel booking.');
+  const handleDeleteBooking = async (id) => {
+    if (!window.confirm('Void this ticket and release its seats? This keeps the booking in history.')) {
       return;
     }
-    flash('Booking cancelled and marked refunded.');
-    loadAll();
+    let resp;
+    try {
+      resp = await fetch(apiUrl(`/api/admin/bookings/${encodeURIComponent(id)}`), {
+        method: 'DELETE',
+        headers: await getAdminHeaders(),
+      });
+    } catch (error) {
+      flash(error instanceof Error ? error.message : 'Unable to reach the booking service.');
+      return;
+    }
+    if (!resp.ok) {
+      const data = await resp.json().catch(() => ({}));
+      flash(data.error || 'Unable to void booking.');
+      return;
+    }
+    flash('Booking voided. Payment refund, if required, must be processed separately.');
+    await loadAll();
   };
 
   const handleCreateManualBooking = async (e) => {
@@ -364,6 +381,9 @@ export const AdminDashboardPage = () => {
         customerName: manualCustomerName,
         customerEmail: manualCustomerEmail,
         customerPhone: manualCustomerPhone,
+        paymentMethod: manualBookingPaymentMethod,
+        paymentStatus: manualBookingPaymentStatus,
+        status: manualBookingStatus,
       }),
     });
     const data = await resp.json();
@@ -375,7 +395,11 @@ export const AdminDashboardPage = () => {
     setManualCustomerName('');
     setManualCustomerEmail('');
     setManualCustomerPhone('');
-    flash(`Manual cash booking ${data.booking.bookingCode} created.`);
+    setManualBookingPaymentStatus(
+      manualBookingPaymentMethod === 'cash' ? 'pending_cash' : 'pending'
+    );
+    setManualBookingStatus('pending_payment');
+    flash(`Booking ${data.booking.bookingCode} created.`);
     loadAll();
   };
 
@@ -389,6 +413,9 @@ export const AdminDashboardPage = () => {
         customerName: editingBooking.customerName,
         customerEmail: editingBooking.customerEmail,
         customerPhone: editingBooking.customerPhone,
+        paymentMethod: editingBooking.paymentMethod,
+        paymentStatus: editingBooking.paymentStatus,
+        status: editingBooking.status,
       }),
     });
     const data = await resp.json();
@@ -428,6 +455,69 @@ export const AdminDashboardPage = () => {
     loadAll();
   };
 
+  const handleCreateUser = async (e) => {
+    e.preventDefault();
+    const resp = await fetch(apiUrl('/api/admin/users'), {
+      method: 'POST',
+      headers: await getAdminHeaders(),
+      body: JSON.stringify({
+        email: newUserEmail,
+        displayName: newUserDisplayName,
+        password: newUserPassword,
+        role: newUserRole,
+      }),
+    });
+    const data = await resp.json();
+    if (!resp.ok) {
+      flash(data.error || 'Unable to create user.');
+      return;
+    }
+    setNewUserEmail('');
+    setNewUserDisplayName('');
+    setNewUserPassword('');
+    setNewUserRole('user');
+    flash('User account created.');
+    loadAll();
+  };
+
+  const handleSaveUser = async (e) => {
+    e.preventDefault();
+    const resp = await fetch(apiUrl(`/api/admin/users/${encodeURIComponent(editingUser.uid)}`), {
+      method: 'PUT',
+      headers: await getAdminHeaders(),
+      body: JSON.stringify({
+        email: editingUser.email,
+        displayName: editingUser.displayName,
+        role: editingUser.role,
+      }),
+    });
+    const data = await resp.json();
+    if (!resp.ok) {
+      flash(data.error || 'Unable to update user.');
+      return;
+    }
+    setEditingUser(null);
+    flash('User account updated.');
+    loadAll();
+  };
+
+  const handleDeleteUser = async (targetUser) => {
+    if (!window.confirm(`Permanently delete ${targetUser.email} and their sign-in account?`)) {
+      return;
+    }
+    const resp = await fetch(apiUrl(`/api/admin/users/${encodeURIComponent(targetUser.uid)}`), {
+      method: 'DELETE',
+      headers: await getAdminHeaders(),
+    });
+    const data = await resp.json();
+    if (!resp.ok) {
+      flash(data.error || 'Unable to delete user.');
+      return;
+    }
+    flash('User account deleted.');
+    loadAll();
+  };
+
   const handleSaveSettings = async (patch) => {
     const resp = await fetch(apiUrl('/api/admin/settings'), {
       method: 'PUT',
@@ -445,6 +535,7 @@ export const AdminDashboardPage = () => {
   };
 
   const filteredBookings = bookings.filter((b) => {
+    if (!showVoidedBookings && b.status === 'cancelled') return false;
     if (!bookingSearch.trim()) return true;
     const q = bookingSearch.toLowerCase();
     return (
@@ -1047,7 +1138,7 @@ export const AdminDashboardPage = () => {
             className="grid grid-cols-1 gap-3 rounded-xl border border-white/10 bg-[#111420] p-4 md:grid-cols-2"
           >
             <h2 className="font-display text-lg font-semibold text-white md:col-span-2">
-              Create Manual Cash Booking
+              Create Admin Booking
             </h2>
             <select
               required
@@ -1094,13 +1185,86 @@ export const AdminDashboardPage = () => {
               placeholder="Customer phone"
               className="rounded-lg border border-white/15 bg-[#0b0d14] px-3 py-2 text-sm text-white"
             />
+            <select
+              value={manualBookingPaymentMethod}
+              onChange={(e) => {
+                const paymentMethod = e.target.value;
+                setManualBookingPaymentMethod(paymentMethod);
+                setManualBookingPaymentStatus((current) =>
+                  current === 'pending' || current === 'pending_cash'
+                    ? paymentMethod === 'cash'
+                      ? 'pending_cash'
+                      : 'pending'
+                    : current
+                );
+              }}
+              className="rounded-lg border border-white/15 bg-[#0b0d14] px-3 py-2 text-sm text-white"
+              aria-label="Booking payment method"
+            >
+              <option value="esewa">eSewa</option>
+              <option value="khalti">Khalti</option>
+              <option value="cash">Cash on hand</option>
+            </select>
+            <select
+              value={manualBookingStatus}
+              onChange={(e) => {
+                const status = e.target.value;
+                setManualBookingStatus(status);
+                if (status === 'pending_payment') {
+                  setManualBookingPaymentStatus(
+                    manualBookingPaymentMethod === 'cash' ? 'pending_cash' : 'pending'
+                  );
+                }
+                if (status === 'confirmed' || status === 'checked_in') {
+                  setManualBookingPaymentStatus('verified');
+                }
+              }}
+              className="rounded-lg border border-white/15 bg-[#0b0d14] px-3 py-2 text-sm text-white"
+              aria-label="Manual booking status"
+            >
+              <option value="pending_payment">Awaiting payment</option>
+              <option value="confirmed">Confirmed</option>
+              <option value="checked_in">Checked in</option>
+              <option value="cancelled">Cancelled</option>
+            </select>
+            <select
+              value={manualBookingPaymentStatus}
+              onChange={(e) => {
+                const paymentStatus = e.target.value;
+                setManualBookingPaymentStatus(paymentStatus);
+                setManualBookingStatus((current) => {
+                  if (current === 'cancelled') return current;
+                  if (paymentStatus === 'pending' || paymentStatus === 'pending_cash') {
+                    return 'pending_payment';
+                  }
+                  return current === 'checked_in' ? current : 'confirmed';
+                });
+              }}
+              className="rounded-lg border border-white/15 bg-[#0b0d14] px-3 py-2 text-sm text-white"
+              aria-label="Payment confirmation"
+            >
+              {manualBookingPaymentMethod === 'cash' ? (
+                <>
+                  <option value="pending_cash">Cash due at cinema</option>
+                  <option value="verified">Cash received on hand</option>
+                </>
+              ) : (
+                <>
+                  <option value="pending">Awaiting online payment</option>
+                  <option value="verified">Payment received and confirmed</option>
+                </>
+              )}
+            </select>
             <button
               type="submit"
-              disabled={!settings.cashAtCounterEnabled || shows.length === 0}
+              disabled={shows.length === 0}
               className="rounded-lg bg-violet-600 px-4 py-2 text-xs font-semibold text-white disabled:cursor-not-allowed disabled:opacity-50"
             >
-              Issue Cash Booking & QR
+              Create Booking
             </button>
+            <p className="text-xs text-slate-400 md:col-span-2">
+              Mark payment received only after confirming it. Cash due at cinema stays pending.
+            </p>
           </form>
 
           <form
@@ -1134,15 +1298,26 @@ export const AdminDashboardPage = () => {
             )}
           </form>
 
-          <div className="flex items-center justify-between gap-4">
+          <div className="flex flex-wrap items-center justify-between gap-4">
             <h2 className="font-display text-lg font-semibold text-white">All Bookings</h2>
-            <input
-              type="search"
-              value={bookingSearch}
-              onChange={(e) => setBookingSearch(e.target.value)}
-              placeholder="Search booking ID, customer, movie..."
-              className="w-64 rounded-lg border border-white/15 bg-[#0b0d14] px-3 py-2 text-xs text-white"
-            />
+            <div className="flex flex-wrap items-center gap-4">
+              <label className="flex items-center gap-2 text-xs text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={showVoidedBookings}
+                  onChange={(e) => setShowVoidedBookings(e.target.checked)}
+                  className="accent-violet-600"
+                />
+                Show voided
+              </label>
+              <input
+                type="search"
+                value={bookingSearch}
+                onChange={(e) => setBookingSearch(e.target.value)}
+                placeholder="Search booking ID, customer, movie..."
+                className="w-64 rounded-lg border border-white/15 bg-[#0b0d14] px-3 py-2 text-xs text-white"
+              />
+            </div>
           </div>
 
           <div className="overflow-x-auto rounded-xl border border-white/10 bg-[#111420]">
@@ -1199,6 +1374,60 @@ export const AdminDashboardPage = () => {
                               className="w-full rounded border border-white/15 bg-[#0b0d14] px-2 py-1 text-xs text-white"
                               aria-label="Customer phone"
                             />
+                            <select
+                              value={editingBooking.status}
+                              onChange={(e) =>
+                                setEditingBooking((current) => ({ ...current, status: e.target.value }))
+                              }
+                              className="w-full rounded border border-white/15 bg-[#0b0d14] px-2 py-1 text-xs text-white"
+                              aria-label="Booking confirmation status"
+                            >
+                              <option value="pending_payment">Awaiting Payment</option>
+                              <option value="confirmed">Confirmed</option>
+                              <option value="checked_in">Checked In</option>
+                              <option value="cancelled">Cancelled</option>
+                            </select>
+                            <select
+                              value={editingBooking.paymentStatus}
+                              onChange={(e) =>
+                                setEditingBooking((current) => ({
+                                  ...current,
+                                  paymentStatus: e.target.value,
+                                  ...(e.target.value === 'pending' || e.target.value === 'pending_cash'
+                                    ? { status: 'pending_payment' }
+                                    : e.target.value === 'verified' && current.status === 'pending_payment'
+                                      ? { status: 'confirmed' }
+                                      : {}),
+                                }))
+                              }
+                              className="w-full rounded border border-white/15 bg-[#0b0d14] px-2 py-1 text-xs text-white"
+                              aria-label="Payment confirmation status"
+                            >
+                              {editingBooking.paymentMethod === 'cash' && (
+                                <option value="pending_cash">Cash due at cinema</option>
+                              )}
+                              {editingBooking.paymentMethod !== 'cash' && (
+                                <option value="pending">Payment Pending</option>
+                              )}
+                              <option value="verified">Payment Verified</option>
+                              <option value="refunded">Refunded externally</option>
+                              <option value="failed">Payment Failed</option>
+                              <option value="cancelled">Payment Cancelled</option>
+                            </select>
+                            <select
+                              value={editingBooking.paymentMethod}
+                              onChange={(e) =>
+                                setEditingBooking((current) => ({ ...current, paymentMethod: e.target.value }))
+                              }
+                              className="w-full rounded border border-white/15 bg-[#0b0d14] px-2 py-1 text-xs text-white"
+                              aria-label="Booking payment gateway"
+                            >
+                              <option value="esewa">eSewa</option>
+                              <option value="khalti">Khalti</option>
+                              {editingBooking.paymentMethod === 'cash' && (
+                                <option value="cash">Legacy Cash</option>
+                              )}
+                            </select>
                             <div className="flex gap-2">
                               <button type="submit" className="text-emerald-300">Save</button>
                               <button type="button" onClick={() => setEditingBooking(null)} className="text-slate-400">
@@ -1223,7 +1452,15 @@ export const AdminDashboardPage = () => {
                         NPR {b.grandTotalNpr}
                       </td>
                       <td className="px-4 py-3 text-slate-300">
-                        {b.status} ({b.paymentStatus})
+                        {b.status} · {b.paymentMethod} (
+                          {b.paymentStatus === 'verified' && b.paymentMode !== 'manual'
+                            ? 'Payment done online'
+                            : b.paymentStatus === 'verified'
+                              ? 'Payment received'
+                              : b.paymentStatus === 'pending_cash'
+                                ? 'Cash due at cinema'
+                              : b.paymentStatus}
+                        )
                       </td>
                       <td className="px-4 py-3">
                         {editingBooking?.id !== b.id && (
@@ -1235,13 +1472,13 @@ export const AdminDashboardPage = () => {
                             Edit
                           </button>
                         )}
-                        {b.status !== 'cancelled' && (
+                        {b.status !== 'cancelled' && b.status !== 'checked_in' && (
                           <button
                             type="button"
-                            onClick={() => handleRefundBooking(b.id)}
+                            onClick={() => handleDeleteBooking(b.id)}
                             className="rounded-md border border-red-500/40 px-2.5 py-1 text-red-300 hover:bg-red-500/15"
                           >
-                            Cancel / Void Ticket
+                            Delete / Void
                           </button>
                         )}
                       </td>
@@ -1271,18 +1508,16 @@ export const AdminDashboardPage = () => {
               />
             </label>
             <label className="flex items-center justify-between text-sm text-slate-300">
-              <span>Allow Cash at Cinema Counter</span>
+              <span>Enable Khalti</span>
               <input
                 type="checkbox"
-                checked={settings.cashAtCounterEnabled}
-                onChange={(e) =>
-                  handleSaveSettings({ cashAtCounterEnabled: e.target.checked })
-                }
+                checked={settings.khaltiEnabled !== false}
+                onChange={(e) => handleSaveSettings({ khaltiEnabled: e.target.checked })}
                 className="h-4 w-4 accent-violet-600"
               />
             </label>
             <p className="text-xs text-slate-400">
-              eSewa and cash are currently supported. Khalti requires a payment-gateway integration before it can be enabled.
+              Only eSewa and Khalti are accepted. Live checkout requires each provider's credentials in the backend environment.
             </p>
             <h2 className="border-t border-white/10 pt-4 font-display text-lg font-semibold text-white">
               Checkout & Seat Lock Settings
@@ -1324,31 +1559,168 @@ export const AdminDashboardPage = () => {
             <h2 className="font-display text-lg font-semibold text-white">
               Registered Users ({users.length})
             </h2>
+            <form
+              onSubmit={handleCreateUser}
+              className="grid grid-cols-1 gap-3 rounded-xl border border-white/10 bg-[#111420] p-4 sm:grid-cols-2"
+            >
+              <h3 className="font-semibold text-white sm:col-span-2">Create User Account</h3>
+              <input
+                required
+                type="text"
+                maxLength={100}
+                value={newUserDisplayName}
+                onChange={(e) => setNewUserDisplayName(e.target.value)}
+                placeholder="Full name"
+                aria-label="New user's full name"
+                className="rounded-lg border border-white/15 bg-[#0b0d14] px-3 py-2 text-sm text-white"
+              />
+              <input
+                required
+                type="email"
+                maxLength={254}
+                value={newUserEmail}
+                onChange={(e) => setNewUserEmail(e.target.value)}
+                placeholder="Email address"
+                aria-label="New user's email address"
+                className="rounded-lg border border-white/15 bg-[#0b0d14] px-3 py-2 text-sm text-white"
+              />
+              <input
+                required
+                type="password"
+                minLength={6}
+                maxLength={128}
+                autoComplete="new-password"
+                value={newUserPassword}
+                onChange={(e) => setNewUserPassword(e.target.value)}
+                placeholder="Initial password"
+                aria-label="New user's initial password"
+                className="rounded-lg border border-white/15 bg-[#0b0d14] px-3 py-2 text-sm text-white"
+              />
+              <div className="flex gap-2">
+                <select
+                  value={newUserRole}
+                  onChange={(e) => setNewUserRole(e.target.value)}
+                  aria-label="New user's role"
+                  className="min-w-0 flex-1 rounded-lg border border-white/15 bg-[#0b0d14] px-3 py-2 text-sm text-white"
+                >
+                  <option value="user">User</option>
+                  <option value="admin">Admin</option>
+                </select>
+                <button
+                  type="submit"
+                  className="rounded-lg bg-violet-600 px-4 py-2 text-xs font-semibold text-white hover:bg-violet-500"
+                >
+                  Create User
+                </button>
+              </div>
+              <p className="text-xs text-slate-400 sm:col-span-2">
+                User account management requires Firebase Admin credentials configured on the backend.
+              </p>
+            </form>
             {users.map((u) => (
-              <div
-                key={u.uid}
-                className="flex items-center justify-between rounded-xl border border-white/10 bg-[#111420] p-4 text-xs"
-              >
-                <div>
-                  <div className="font-semibold text-white">{u.displayName}</div>
-                  <div className="text-slate-400">{u.email}</div>
-                </div>
-                <div className="flex items-center gap-2">
-                  <span className="font-mono-num text-violet-300">{u.role}</span>
-                  {u.email !== 'itophidimmun2023@gmail.com' && (
+              editingUser?.uid === u.uid ? (
+                <form
+                  key={u.uid}
+                  onSubmit={handleSaveUser}
+                  className="grid grid-cols-1 gap-2 rounded-xl border border-violet-400/30 bg-[#111420] p-4 sm:grid-cols-[1fr_1fr_auto_auto]"
+                >
+                  <input
+                    required
+                    type="text"
+                    maxLength={100}
+                    value={editingUser.displayName}
+                    onChange={(e) =>
+                      setEditingUser((current) => ({ ...current, displayName: e.target.value }))
+                    }
+                    aria-label="Edit user's full name"
+                    className="rounded-lg border border-white/15 bg-[#0b0d14] px-3 py-2 text-sm text-white"
+                  />
+                  <input
+                    required
+                    type="email"
+                    maxLength={254}
+                    value={editingUser.email}
+                    onChange={(e) =>
+                      setEditingUser((current) => ({ ...current, email: e.target.value }))
+                    }
+                    aria-label="Edit user's email address"
+                    className="rounded-lg border border-white/15 bg-[#0b0d14] px-3 py-2 text-sm text-white"
+                  />
+                  <select
+                    value={editingUser.role}
+                    onChange={(e) =>
+                      setEditingUser((current) => ({ ...current, role: e.target.value }))
+                    }
+                    aria-label="Edit user's role"
+                    className="rounded-lg border border-white/15 bg-[#0b0d14] px-3 py-2 text-sm text-white"
+                  >
+                    <option value="user">User</option>
+                    <option value="admin">Admin</option>
+                  </select>
+                  <div className="flex gap-2">
+                    <button
+                      type="submit"
+                      className="rounded-md bg-violet-600 px-3 py-2 text-xs font-semibold text-white hover:bg-violet-500"
+                    >
+                      Save
+                    </button>
                     <button
                       type="button"
-                      onClick={() =>
-                        handleToggleUserRole(u.uid, u.role === 'admin' ? 'user' : 'admin')
-                      }
-                      className="rounded-md border border-white/15 bg-white/5 px-2.5 py-1 text-slate-200 hover:bg-white/10"
+                      onClick={() => setEditingUser(null)}
+                      className="rounded-md border border-white/15 px-3 py-2 text-xs text-slate-200 hover:bg-white/10"
                     >
-                      {u.role === 'admin' ? 'Demote' : 'Make Admin'}
+                      Cancel
                     </button>
-                  )}
+                  </div>
+                </form>
+              ) : (
+                <div
+                  key={u.uid}
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/10 bg-[#111420] p-4 text-xs"
+                >
+                  <div>
+                    <div className="font-semibold text-white">{u.displayName}</div>
+                    <div className="text-slate-400">{u.email}</div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-mono-num text-violet-300">{u.role}</span>
+                    {u.email.toLowerCase() !== 'itophidimmun2023@gmail.com' && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleToggleUserRole(u.uid, u.role === 'admin' ? 'user' : 'admin')
+                          }
+                          className="rounded-md border border-white/15 bg-white/5 px-2.5 py-1 text-slate-200 hover:bg-white/10"
+                        >
+                          {u.role === 'admin' ? 'Demote' : 'Make Admin'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setEditingUser({ ...u })}
+                          className="rounded-md border border-white/15 bg-white/5 px-2.5 py-1 text-slate-200 hover:bg-white/10"
+                        >
+                          Edit
+                        </button>
+                        <button
+                          type="button"
+                          disabled={u.uid === user.uid}
+                          onClick={() => handleDeleteUser(u)}
+                          className="rounded-md border border-red-400/30 bg-red-500/10 px-2.5 py-1 text-red-200 hover:bg-red-500/20 disabled:cursor-not-allowed disabled:opacity-40"
+                        >
+                          Delete
+                        </button>
+                      </>
+                    )}
+                  </div>
                 </div>
-              </div>
+              )
             ))}
+            {users.length === 0 && (
+              <p className="rounded-xl border border-white/10 bg-[#111420] p-4 text-sm text-slate-400">
+                No registered users yet.
+              </p>
+            )}
           </div>
         </div>
       )}

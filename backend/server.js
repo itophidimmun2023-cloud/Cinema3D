@@ -6,8 +6,13 @@ import http from 'http';
 import path from 'path';
 import { Server as SocketIOServer } from 'socket.io';
 import { fileURLToPath, pathToFileURL } from 'url';
-import { verifyFirebaseIdToken } from './firebaseAuth.js';
-import { getPaymentCapabilities, verifyPaymentWithProvider } from './payments.js';
+import { getFirebaseAdminAuth, verifyFirebaseIdToken } from './firebaseAuth.js';
+import {
+  createEsewaSignature,
+  getPaymentCapabilities,
+  initiateKhaltiPayment,
+  verifyPaymentWithProvider,
+} from './payments.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -24,6 +29,7 @@ export async function createBackendApp() {
     if (missingConfig.length > 0) {
       throw new Error(`Missing required production environment variables: ${missingConfig.join(', ')}`);
     }
+    if (process.env.FIREBASE_SERVICE_ACCOUNT_JSON) getFirebaseAdminAuth();
   }
   await store.initMongoIfConfigured();
   if (process.env.NODE_ENV === 'production' && !store.isMongoActive()) {
@@ -163,6 +169,49 @@ export async function createBackendApp() {
 
   const asyncRoute = (handler) => (req, res, next) =>
     Promise.resolve(handler(req, res, next)).catch(next);
+  const getAdminAuthOrRespond = (res) => {
+    try {
+      const auth = getFirebaseAdminAuth();
+      if (!auth) {
+        res.status(503).json({
+          error: 'Configure FIREBASE_SERVICE_ACCOUNT_JSON to manage Firebase user accounts.',
+        });
+        return null;
+      }
+      return auth;
+    } catch (error) {
+      console.error('Unable to initialize Firebase Admin user management:', error.message);
+      res.status(503).json({
+        error: 'Firebase Admin user management is unavailable. Check backend service credentials.',
+      });
+      return null;
+    }
+  };
+  const sendFirebaseUserError = (error, res) => {
+    if (error.code === 'USER_EMAIL_EXISTS' || error.code === 'auth/email-already-exists') {
+      res.status(409).json({ error: 'A user with this email already exists.' });
+      return true;
+    }
+    if (error.code === 'auth/user-not-found') {
+      res.status(404).json({ error: 'Firebase user account not found.' });
+      return true;
+    }
+    if (
+      error.code === 'auth/invalid-email' ||
+      error.code === 'auth/invalid-password' ||
+      error.code === 'auth/weak-password' ||
+      error.code === 'auth/invalid-display-name'
+    ) {
+      res.status(400).json({ error: error.message });
+      return true;
+    }
+    return false;
+  };
+  const isBootstrapAdmin = (user) =>
+    String(user?.email || '').toLowerCase() === 'itophidimmun2023@gmail.com';
+  const isLastAdmin = (uid) =>
+    store.getUsers().filter((user) => user.role === 'admin').length <= 1 &&
+    store.getUserByUid(uid)?.role === 'admin';
   const hasValidShowReferences = (body) => {
     const auditorium = store.getAuditoriumById(String(body.auditoriumId || ''));
     return (
@@ -298,8 +347,18 @@ export async function createBackendApp() {
   });
 
   // Payment Initiation
-  app.post('/api/payments/initiate', (req, res) => {
-    const { showId, seatIds, foodCart, couponCode, method } = req.body || {};
+  app.post('/api/payments/initiate', async (req, res) => {
+    const {
+      showId,
+      seatIds,
+      foodCart,
+      couponCode,
+      method,
+      customerName,
+      customerEmail,
+      customerPhone,
+      returnUrl: requestedReturnUrl,
+    } = req.body || {};
     if (!showId || !Array.isArray(seatIds) || seatIds.length === 0) {
       res.status(400).json({ error: 'Show ID and at least one seat are required.' });
       return;
@@ -319,10 +378,72 @@ export async function createBackendApp() {
       }
 
       const bookingRef = `REF-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
-      const sandboxToken =
-        selectedCap.mode === 'sandbox'
-          ? `SANDBOX-${String(method).toUpperCase()}-${bookingRef}`
-          : undefined;
+      let paymentUrl;
+      let paymentFields;
+      let pidx;
+      let sandboxToken;
+      if (selectedCap.mode === 'sandbox') {
+        sandboxToken = `SANDBOX-${String(method).toUpperCase()}-${bookingRef}`;
+      } else {
+        const defaultOrigin = allowedOrigins[0] || req.headers.origin;
+        const returnUrl = new URL(
+          String(requestedReturnUrl || `${defaultOrigin}/book/${encodeURIComponent(showId)}`)
+        );
+        const validLocalOrigin =
+          allowedOrigins.length > 0
+            ? allowedOrigins.includes(returnUrl.origin)
+            : !req.headers.origin || returnUrl.origin === req.headers.origin;
+        if (
+          !['https:', 'http:'].includes(returnUrl.protocol) ||
+          !validLocalOrigin ||
+          !isAllowedOrigin(returnUrl.origin)
+        ) {
+          res.status(400).json({ error: 'Payment return URL must use the configured frontend origin.' });
+          return;
+        }
+        const websiteUrl = process.env.KHALTI_WEBSITE_URL || defaultOrigin || returnUrl.origin;
+        if (method === 'khalti') {
+          if (!customerName || !customerEmail || !customerPhone) {
+            res.status(400).json({ error: 'Customer details are required for Khalti checkout.' });
+            return;
+          }
+          const khalti = await initiateKhaltiPayment({
+            amountNpr: totals.grandTotalNpr,
+            bookingRef,
+            customer: {
+              name: String(customerName).trim(),
+              email: String(customerEmail).trim(),
+              phone: String(customerPhone).trim(),
+            },
+            returnUrl: returnUrl.toString(),
+            websiteUrl,
+          });
+          paymentUrl = khalti.payment_url;
+          pidx = khalti.pidx;
+        } else if (method === 'esewa') {
+          const merchant = process.env.ESEWA_MERCHANT_CODE;
+          const secret = process.env.ESEWA_SECRET_KEY;
+          const amount = String(totals.grandTotalNpr);
+          paymentUrl =
+            process.env.ESEWA_FORM_URL ||
+            (process.env.ESEWA_MODE === 'sandbox'
+              ? 'https://rc-epay.esewa.com.np/api/epay/main/v2/form'
+              : 'https://epay.esewa.com.np/api/epay/main/v2/form');
+          paymentFields = {
+            amount,
+            tax_amount: '0',
+            total_amount: amount,
+            transaction_uuid: bookingRef,
+            product_code: merchant,
+            product_service_charge: '0',
+            product_delivery_charge: '0',
+            success_url: returnUrl.toString(),
+            failure_url: returnUrl.toString(),
+            signed_field_names: 'total_amount,transaction_uuid,product_code',
+            signature: createEsewaSignature(amount, bookingRef, merchant, secret),
+          };
+        }
+      }
 
       res.json({
         bookingRef,
@@ -330,9 +451,15 @@ export async function createBackendApp() {
         totals,
         mode: selectedCap.mode,
         sandboxToken,
+        paymentUrl,
+        paymentFields,
+        pidx,
       });
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to initiate payment.' });
+      console.error(`Unable to initiate ${String(req.body?.method || 'unknown')} payment:`, err);
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Unable to initiate payment.',
+      });
     }
   });
 
@@ -351,6 +478,7 @@ export async function createBackendApp() {
       bookingRef,
       providerToken,
       esewaData,
+      khaltiPidx,
     } = req.body || {};
 
     if (!showId || !Array.isArray(seatIds) || seatIds.length === 0) {
@@ -370,14 +498,16 @@ export async function createBackendApp() {
         couponCode ? String(couponCode) : undefined
       );
 
+      const capabilities = getPaymentCapabilities(store.getSettings());
       const verification = await verifyPaymentWithProvider({
         method: paymentMethod,
         amountNpr: totals.grandTotalNpr,
         bookingRef: String(bookingRef || `BK-${Date.now()}`),
         providerToken: providerToken ? String(providerToken) : undefined,
         esewaData: esewaData ? String(esewaData) : undefined,
-        cashEnabled: store.getSettings().cashAtCounterEnabled,
-        esewaEnabled: store.getSettings().esewaEnabled,
+        esewaEnabled: capabilities.esewa.enabled,
+        khaltiEnabled: capabilities.khalti.enabled,
+        khaltiPidx: khaltiPidx ? String(khaltiPidx) : undefined,
       });
 
       if (!verification.verified) {
@@ -713,8 +843,36 @@ export async function createBackendApp() {
       res.status(400).json({ error: 'Customer details, showtime, and at least one seat are required.' });
       return;
     }
-    if (!store.getSettings().cashAtCounterEnabled) {
-      res.status(409).json({ error: 'Cash at the cinema counter is disabled.' });
+    if (!['esewa', 'khalti', 'cash'].includes(body.paymentMethod)) {
+      res.status(400).json({ error: 'Choose eSewa, Khalti, or cash on hand for the booking.' });
+      return;
+    }
+    if (!['pending', 'pending_cash', 'verified'].includes(body.paymentStatus)) {
+      res.status(400).json({ error: 'Choose a valid manual payment status.' });
+      return;
+    }
+    if (body.paymentMethod === 'cash' && body.paymentStatus === 'pending') {
+      res.status(400).json({ error: 'Cash payments must be marked cash due or received.' });
+      return;
+    }
+    if (body.paymentMethod !== 'cash' && body.paymentStatus === 'pending_cash') {
+      res.status(400).json({ error: 'Cash due status is only valid for cash-on-hand bookings.' });
+      return;
+    }
+    const status = body.status || (body.paymentStatus === 'verified' ? 'confirmed' : 'pending_payment');
+    if (!['pending_payment', 'confirmed', 'checked_in', 'cancelled'].includes(status)) {
+      res.status(400).json({ error: 'Choose a valid manual booking status.' });
+      return;
+    }
+    if (['confirmed', 'checked_in'].includes(status) && body.paymentStatus !== 'verified') {
+      res.status(400).json({ error: 'Confirmed and checked-in bookings require verified payment.' });
+      return;
+    }
+    if (
+      status === 'pending_payment' &&
+      !['pending', 'pending_cash'].includes(body.paymentStatus)
+    ) {
+      res.status(400).json({ error: 'Awaiting-payment bookings must use pending payment status.' });
       return;
     }
     const show = store.getShowById(String(body.showId));
@@ -730,12 +888,13 @@ export async function createBackendApp() {
         customerEmail: String(body.customerEmail).trim(),
         customerPhone: String(body.customerPhone).trim(),
         showId: String(body.showId),
-        seatIds: body.seatIds.map(String),
+        seatIds: Array.from(new Set(body.seatIds.map((seat) => String(seat).trim()))),
         foodCart: [],
-        paymentMethod: 'cash',
-        paymentMode: 'live',
-        paymentStatus: 'pending_cash',
-        transactionId: `CASH-ADMIN-${crypto.randomUUID()}`,
+        paymentMethod: body.paymentMethod,
+        paymentMode: 'manual',
+        paymentStatus: body.paymentStatus,
+        transactionId: `ADMIN-${String(body.paymentMethod).toUpperCase()}-${crypto.randomUUID()}`,
+        status,
       });
       io.to(`show:${show.id}`).emit('seats:updated', {
         showId: show.id,
@@ -752,17 +911,51 @@ export async function createBackendApp() {
 
   app.put('/api/admin/bookings/:id', requireAdmin, asyncRoute(async (req, res) => {
     try {
-      const booking = await store.updateBookingContact(req.params.id, req.body || {});
-      if (!booking) {
+      const result = await store.updateAdminBooking(req.params.id, req.body || {});
+      if (!result) {
         res.status(404).json({ error: 'Booking not found.' });
         return;
       }
-      res.json({ booking });
+      if (result.show) {
+        io.to(`show:${result.show.id}`).emit('seats:updated', {
+          showId: result.show.id,
+          bookedSeats: result.show.bookedSeats,
+          lockedSeats: result.show.lockedSeats,
+        });
+      }
+      res.json({ booking: result.booking });
     } catch (error) {
       res.status(400).json({
         error: error instanceof Error ? error.message : 'Unable to update booking details.',
       });
     }
+  }));
+
+  app.delete('/api/admin/bookings/:id', requireAdmin, asyncRoute(async (req, res) => {
+    const booking = store.getAllBookings().find(
+      (item) => item.id === req.params.id || item.bookingCode === req.params.id
+    );
+    if (!booking) {
+      res.status(404).json({ error: 'Booking not found.' });
+      return;
+    }
+    if (booking.status === 'checked_in') {
+      res.status(409).json({ error: 'A checked-in booking cannot be deleted.' });
+      return;
+    }
+    const result = await store.voidAdminBooking(booking.id);
+    if (!result) {
+      res.status(404).json({ error: 'Booking not found.' });
+      return;
+    }
+    if (result.show) {
+      io.to(`show:${result.show.id}`).emit('seats:updated', {
+        showId: result.show.id,
+        bookedSeats: result.show.bookedSeats,
+        lockedSeats: result.show.lockedSeats,
+      });
+    }
+    res.json({ booking: result.booking });
   }));
 
   app.post('/api/admin/bookings/:id/refund', requireAdmin, asyncRoute(async (req, res) => {
@@ -796,10 +989,212 @@ export async function createBackendApp() {
     res.json({ users: store.getUsers() });
   });
 
+  app.post('/api/admin/users', requireAdmin, asyncRoute(async (req, res) => {
+    const body = req.body || {};
+    const email = String(body.email || '').trim().toLowerCase();
+    const displayName = String(body.displayName || '').trim();
+    const password = String(body.password || '');
+    const role = body.role || 'user';
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) {
+      res.status(400).json({ error: 'Enter a valid email address.' });
+      return;
+    }
+    if (!displayName || displayName.length > 100) {
+      res.status(400).json({ error: 'Display name is required and must be 100 characters or fewer.' });
+      return;
+    }
+    if (password.length < 6 || password.length > 128) {
+      res.status(400).json({ error: 'Password must be between 6 and 128 characters.' });
+      return;
+    }
+    if (role !== 'user' && role !== 'admin') {
+      res.status(400).json({ error: 'Role must be user or admin.' });
+      return;
+    }
+    if (email === 'itophidimmun2023@gmail.com') {
+      res.status(409).json({ error: 'The bootstrap administrator account is reserved.' });
+      return;
+    }
+    if (store.getUsers().some((user) => user.email.toLowerCase() === email)) {
+      res.status(409).json({ error: 'A user with this email already exists.' });
+      return;
+    }
+
+    const auth = getAdminAuthOrRespond(res);
+    if (!auth) return;
+
+    let authUser;
+    try {
+      authUser = await auth.createUser({ email, displayName, password });
+      const user = await store.createManagedUser({
+        uid: authUser.uid,
+        email,
+        displayName,
+        role,
+      });
+      res.status(201).json({ user });
+    } catch (error) {
+      if (authUser) {
+        try {
+          await auth.deleteUser(authUser.uid);
+        } catch (rollbackError) {
+          console.error('Unable to roll back Firebase user creation:', rollbackError.message);
+        }
+      }
+      if (sendFirebaseUserError(error, res)) return;
+      throw error;
+    }
+  }));
+
+  app.put('/api/admin/users/:uid', requireAdmin, asyncRoute(async (req, res) => {
+    const existing = store.getUserByUid(req.params.uid);
+    if (!existing) {
+      res.status(404).json({ error: 'User not found.' });
+      return;
+    }
+    if (isBootstrapAdmin(existing)) {
+      res.status(403).json({ error: 'The bootstrap administrator account cannot be edited.' });
+      return;
+    }
+
+    const body = req.body || {};
+    const email = String(body.email || '').trim().toLowerCase();
+    const displayName = String(body.displayName || '').trim();
+    const role = body.role;
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) {
+      res.status(400).json({ error: 'Enter a valid email address.' });
+      return;
+    }
+    if (!displayName || displayName.length > 100) {
+      res.status(400).json({ error: 'Display name is required and must be 100 characters or fewer.' });
+      return;
+    }
+    if (email === 'itophidimmun2023@gmail.com') {
+      res.status(409).json({ error: 'The bootstrap administrator email is reserved.' });
+      return;
+    }
+    if (role !== 'user' && role !== 'admin') {
+      res.status(400).json({ error: 'Role must be user or admin.' });
+      return;
+    }
+    if (
+      store.getUsers().some(
+        (user) => user.uid !== existing.uid && user.email.toLowerCase() === email
+      )
+    ) {
+      res.status(409).json({ error: 'A user with this email already exists.' });
+      return;
+    }
+    if (role === 'user' && isLastAdmin(existing.uid)) {
+      res.status(409).json({ error: 'At least one administrator account must remain.' });
+      return;
+    }
+
+    const identityPatch = {};
+    if (email !== existing.email.toLowerCase()) identityPatch.email = email;
+    if (displayName !== existing.displayName) identityPatch.displayName = displayName;
+    let auth;
+    let previousAuthUser;
+    if (Object.keys(identityPatch).length > 0) {
+      auth = getAdminAuthOrRespond(res);
+      if (!auth) return;
+      try {
+        previousAuthUser = await auth.getUser(existing.uid);
+        await auth.updateUser(existing.uid, identityPatch);
+      } catch (error) {
+        if (sendFirebaseUserError(error, res)) return;
+        throw error;
+      }
+    }
+
+    try {
+      const user = await store.updateManagedUser(existing.uid, { email, displayName, role });
+      if (!user) {
+        if (previousAuthUser) {
+          await auth.updateUser(existing.uid, {
+            email: previousAuthUser.email,
+            displayName: previousAuthUser.displayName,
+          });
+        }
+        res.status(404).json({ error: 'User not found.' });
+        return;
+      }
+      res.json({ user });
+    } catch (error) {
+      if (previousAuthUser) {
+        try {
+          await auth.updateUser(existing.uid, {
+            email: previousAuthUser.email,
+            displayName: previousAuthUser.displayName,
+          });
+        } catch (rollbackError) {
+          console.error('Unable to roll back Firebase user edits:', rollbackError.message);
+        }
+      }
+      if (sendFirebaseUserError(error, res)) return;
+      throw error;
+    }
+  }));
+
+  app.delete('/api/admin/users/:uid', requireAdmin, asyncRoute(async (req, res) => {
+    const existing = store.getUserByUid(req.params.uid);
+    if (!existing) {
+      res.status(404).json({ error: 'User not found.' });
+      return;
+    }
+    if (req.verifiedUser.uid === existing.uid) {
+      res.status(409).json({ error: 'You cannot delete the account currently in use.' });
+      return;
+    }
+    if (isBootstrapAdmin(existing)) {
+      res.status(403).json({ error: 'The bootstrap administrator account cannot be deleted.' });
+      return;
+    }
+    if (isLastAdmin(existing.uid)) {
+      res.status(409).json({ error: 'At least one administrator account must remain.' });
+      return;
+    }
+
+    const auth = getAdminAuthOrRespond(res);
+    if (!auth) return;
+    const deleted = await store.deleteManagedUser(existing.uid);
+    if (!deleted) {
+      res.status(404).json({ error: 'User not found.' });
+      return;
+    }
+    try {
+      await auth.deleteUser(existing.uid);
+    } catch (error) {
+      if (error.code !== 'auth/user-not-found') {
+        try {
+          await store.createManagedUser(deleted);
+        } catch (rollbackError) {
+          console.error('Unable to restore the user profile after Firebase deletion failed:', rollbackError.message);
+        }
+        if (sendFirebaseUserError(error, res)) return;
+        throw error;
+      }
+    }
+    res.json({ ok: true });
+  }));
+
   app.put('/api/admin/users/:uid/role', requireAdmin, asyncRoute(async (req, res) => {
     const { role } = req.body || {};
     if (role !== 'user' && role !== 'admin') {
       res.status(400).json({ error: 'Role must be user or admin.' });
+      return;
+    }
+    const existing = store.getUserByUid(req.params.uid);
+    if (!existing) {
+      res.status(404).json({ error: 'User not found.' });
+      return;
+    }
+    if (isBootstrapAdmin(existing) && role !== 'admin') {
+      res.status(403).json({ error: 'The bootstrap administrator role cannot be changed.' });
+      return;
+    }
+    if (role === 'user' && isLastAdmin(existing.uid)) {
+      res.status(409).json({ error: 'At least one administrator account must remain.' });
       return;
     }
     const user = await store.setUserRole(req.params.uid, role);

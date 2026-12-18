@@ -2,6 +2,8 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { cert, getApps, initializeApp } from 'firebase-admin/app';
+import { getAuth } from 'firebase-admin/auth';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -12,6 +14,7 @@ const CERTS_URL =
 let cachedCerts = {};
 let certsExpiresAt = 0;
 let cachedProjectId = null;
+let cachedAdminAuth = null;
 
 function resolveFirebaseConfigPath() {
   const candidates = [
@@ -38,6 +41,32 @@ function getFirebaseProjectId() {
   }
   cachedProjectId = raw.projectId;
   return cachedProjectId;
+}
+
+export function getFirebaseAdminAuth() {
+  if (cachedAdminAuth) return cachedAdminAuth;
+
+  const serviceAccountJson = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+  if (!serviceAccountJson) return null;
+
+  let serviceAccount;
+  try {
+    serviceAccount = JSON.parse(serviceAccountJson);
+  } catch {
+    throw new Error('FIREBASE_SERVICE_ACCOUNT_JSON must contain valid service-account JSON.');
+  }
+
+  const projectId = getFirebaseProjectId();
+  if (serviceAccount.project_id !== projectId) {
+    throw new Error('Firebase Admin credentials do not match FIREBASE_PROJECT_ID.');
+  }
+
+  const appName = 'cineverse-admin-users';
+  const app =
+    getApps().find((item) => item.name === appName) ||
+    initializeApp({ credential: cert(serviceAccount), projectId }, appName);
+  cachedAdminAuth = getAuth(app);
+  return cachedAdminAuth;
 }
 
 async function getGooglePublicCerts() {

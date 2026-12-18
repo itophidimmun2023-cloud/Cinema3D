@@ -549,18 +549,29 @@ class PhidimCinemaStore {
       paymentMode: params.paymentMode,
       paymentStatus: params.paymentStatus,
       transactionId: params.transactionId,
-      status: 'confirmed',
+      status:
+        params.status ||
+        (params.paymentStatus === 'pending' || params.paymentStatus === 'pending_cash'
+          ? 'pending_payment'
+          : 'confirmed'),
       createdAt: new Date().toISOString(),
     };
 
-    show.bookedSeats = Array.from(new Set([...show.bookedSeats, ...params.seatIds]));
-    show.lockedSeats = show.lockedSeats.filter((l) => !params.seatIds.includes(l.seatId));
+    if (booking.status !== 'cancelled') {
+      show.bookedSeats = Array.from(new Set([...show.bookedSeats, ...params.seatIds]));
+      show.lockedSeats = show.lockedSeats.filter((l) => !params.seatIds.includes(l.seatId));
+    }
     this.state.bookings.unshift(booking);
 
     const notification = {
       id: `notif-${crypto.randomUUID()}`,
       userId: params.userId,
-      title: 'Booking Confirmed',
+      title:
+        booking.status === 'pending_payment'
+          ? 'Payment Required'
+          : booking.status === 'cancelled'
+            ? 'Booking Cancelled'
+            : 'Booking Confirmed',
       message: `${booking.movieTitle} (${booking.seats.map((s) => s.seatId).join(', ')}) at ${booking.cinemaName} — Ref ${booking.bookingCode}`,
       read: false,
       createdAt: new Date().toISOString(),
@@ -631,7 +642,7 @@ class PhidimCinemaStore {
     return this.state.bookings;
   }
 
-  async updateBookingContact(bookingId, patch) {
+  async updateAdminBooking(bookingId, patch) {
     const booking = this.state.bookings.find((item) => item.id === bookingId);
     if (!booking) return undefined;
     const contact = {
@@ -642,12 +653,119 @@ class PhidimCinemaStore {
     if (!contact.customerName || !contact.customerEmail || !contact.customerPhone) {
       throw new Error('Customer name, email, and phone are required.');
     }
-    if (this.mongoConnected) {
-      await BookingModel.updateOne({ id: bookingId }, { $set: contact });
+    if (
+      patch.paymentMethod &&
+      !['esewa', 'khalti'].includes(patch.paymentMethod) &&
+      !(patch.paymentMethod === 'cash' && booking.paymentMethod === 'cash')
+    ) {
+      throw new Error('Payment method must be eSewa, Khalti, or cash on hand.');
     }
-    Object.assign(booking, contact);
+    const allowedStatuses = ['confirmed', 'pending_payment', 'cancelled', 'checked_in'];
+    const allowedPaymentStatuses = [
+      'verified',
+      'pending',
+      'pending_cash',
+      'refunded',
+      'failed',
+      'cancelled',
+    ];
+    const status = patch.status || booking.status;
+    const paymentStatus = patch.paymentStatus || booking.paymentStatus;
+    if (!allowedStatuses.includes(status)) throw new Error('Invalid booking status.');
+    if (!allowedPaymentStatuses.includes(paymentStatus)) {
+      throw new Error('Invalid payment confirmation status.');
+    }
+    const paymentMethod = patch.paymentMethod || booking.paymentMethod;
+    if (paymentStatus === 'pending_cash' && paymentMethod !== 'cash') {
+      throw new Error('Cash due status is only valid for cash-on-hand bookings.');
+    }
+    if (paymentMethod === 'cash' && paymentStatus === 'pending') {
+      throw new Error('Cash-on-hand bookings must be marked cash due or received.');
+    }
+    if (['confirmed', 'checked_in'].includes(status) && paymentStatus !== 'verified') {
+      throw new Error('A booking must have verified payment before it can be confirmed or checked in.');
+    }
+    if (status === 'pending_payment' && !['pending', 'pending_cash'].includes(paymentStatus)) {
+      throw new Error('Pending-payment bookings must use a pending payment status.');
+    }
+
+    const show = this.state.shows.find((item) => item.id === booking.showId);
+    let bookedSeats;
+    if (show && booking.status === 'cancelled' && status !== 'cancelled') {
+      const seatIds = booking.seats.map((seat) => seat.seatId);
+      if (seatIds.some((seatId) => show.bookedSeats.includes(seatId))) {
+        throw new Error('One or more seats have since been booked and cannot be restored.');
+      }
+      bookedSeats = Array.from(new Set([...show.bookedSeats, ...seatIds]));
+    } else if (show && booking.status !== 'cancelled' && status === 'cancelled') {
+      const seatIds = new Set(booking.seats.map((seat) => seat.seatId));
+      bookedSeats = show.bookedSeats.filter((seatId) => !seatIds.has(seatId));
+    }
+
+    const updates = {
+      ...contact,
+      status,
+      paymentStatus,
+      ...(patch.paymentMethod ? { paymentMethod: patch.paymentMethod } : {}),
+    };
+    if (this.mongoConnected) {
+      await Promise.all([
+        BookingModel.updateOne({ id: bookingId }, { $set: updates }),
+        show && bookedSeats
+          ? ShowModel.updateOne({ id: show.id }, { $set: { bookedSeats } })
+          : Promise.resolve(),
+        PaymentModel.updateOne(
+          { bookingId: booking.id },
+          {
+            $set: {
+              method: updates.paymentMethod || booking.paymentMethod,
+              status: paymentStatus,
+            },
+          }
+        ),
+      ]);
+    }
+    Object.assign(booking, updates);
+    if (show && bookedSeats) show.bookedSeats = bookedSeats;
     this.persistSync();
-    return booking;
+    return { booking, show: bookedSeats ? show : undefined };
+  }
+
+  async voidAdminBooking(bookingId) {
+    const booking = this.state.bookings.find(
+      (item) => item.id === bookingId || item.bookingCode === bookingId
+    );
+    if (!booking || booking.status === 'checked_in') return undefined;
+    if (booking.status === 'cancelled') return { booking };
+
+    const paymentStatus = ['verified', 'refunded', 'failed'].includes(booking.paymentStatus)
+      ? booking.paymentStatus
+      : 'cancelled';
+    const show = this.state.shows.find((item) => item.id === booking.showId);
+    const bookingSeatIds = new Set((booking.seats || []).map((seat) => seat.seatId));
+    const bookedSeats = show
+      ? (show.bookedSeats || []).filter((seatId) => !bookingSeatIds.has(seatId))
+      : undefined;
+
+    if (this.mongoConnected) {
+      await Promise.all([
+        BookingModel.updateOne(
+          { id: booking.id },
+          { $set: { status: 'cancelled', paymentStatus } }
+        ),
+        show ? ShowModel.updateOne({ id: show.id }, { $set: { bookedSeats } }) : Promise.resolve(),
+        PaymentModel.updateOne(
+          { bookingId: booking.id },
+          { $set: { status: paymentStatus } }
+        ),
+      ]);
+    }
+
+    booking.status = 'cancelled';
+    booking.paymentStatus = paymentStatus;
+    if (show && bookedSeats) show.bookedSeats = bookedSeats;
+    this.persistSync();
+    return { booking, show: bookedSeats ? show : undefined };
   }
 
   async cancelOrRefundBooking(bookingId, refund) {
@@ -668,7 +786,7 @@ class PhidimCinemaStore {
         show ? ShowModel.updateOne({ id: show.id }, { $set: { bookedSeats } }) : Promise.resolve(),
         PaymentModel.updateOne(
           { bookingId: booking.id },
-          { $set: { status: refund ? 'refunded' : 'failed' } }
+          { $set: { status: paymentStatus } }
         ),
       ]);
     }
@@ -693,6 +811,13 @@ class PhidimCinemaStore {
       return {
         valid: true,
         message: `Ticket ${booking.bookingCode} already checked in.`,
+        booking,
+      };
+    }
+    if (booking.paymentStatus !== 'verified') {
+      return {
+        valid: false,
+        message: `Payment for booking ${booking.bookingCode} has not been confirmed.`,
         booking,
       };
     }
@@ -769,6 +894,67 @@ class PhidimCinemaStore {
 
   getUsers() {
     return this.state.users;
+  }
+
+  getUserByUid(uid) {
+    return this.state.users.find((user) => user.uid === uid);
+  }
+
+  async createManagedUser(user) {
+    const email = user.email.toLowerCase();
+    if (this.state.users.some((existing) => existing.email.toLowerCase() === email)) {
+      const error = new Error('A user with this email already exists.');
+      error.code = 'USER_EMAIL_EXISTS';
+      throw error;
+    }
+
+    const created = {
+      uid: user.uid,
+      email,
+      displayName: user.displayName,
+      role: user.role,
+      createdAt: user.createdAt || new Date().toISOString(),
+      lastLoginAt: user.lastLoginAt ?? null,
+    };
+    if (this.mongoConnected) await UserModel.create(created);
+    this.state.users.push(created);
+    this.persistSync();
+    return created;
+  }
+
+  async updateManagedUser(uid, patch) {
+    const user = this.getUserByUid(uid);
+    if (!user) return undefined;
+    const normalizedPatch = { ...patch };
+    if (normalizedPatch.email) {
+      normalizedPatch.email = normalizedPatch.email.toLowerCase();
+      if (
+        this.state.users.some(
+          (existing) =>
+            existing.uid !== uid && existing.email.toLowerCase() === normalizedPatch.email
+        )
+      ) {
+        const error = new Error('A user with this email already exists.');
+        error.code = 'USER_EMAIL_EXISTS';
+        throw error;
+      }
+    }
+    if (this.mongoConnected) {
+      await UserModel.updateOne({ uid }, { $set: normalizedPatch });
+    }
+    Object.assign(user, normalizedPatch);
+    this.persistSync();
+    return user;
+  }
+
+  async deleteManagedUser(uid) {
+    const index = this.state.users.findIndex((user) => user.uid === uid);
+    if (index < 0) return undefined;
+    const deleted = this.state.users[index];
+    if (this.mongoConnected) await UserModel.deleteOne({ uid });
+    this.state.users.splice(index, 1);
+    this.persistSync();
+    return deleted;
   }
 
   isAdminUser(email, uid) {

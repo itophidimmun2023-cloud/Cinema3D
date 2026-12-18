@@ -12,9 +12,77 @@ const COLOR_COUPLE = new THREE.Color('#4f172b');
 const COLOR_ACCESSIBLE = new THREE.Color('#1d445c');
 const COLOR_SELECTED_CART = new THREE.Color('#2ee57b');
 const COLOR_WHITE_HIGHLIGHT = new THREE.Color('#f8fafc');
-const COLOR_BOOKED = new THREE.Color('#b91c1c');
 const COLOR_RESERVED = new THREE.Color('#9a3412');
 const COLOR_DIMMED = new THREE.Color('#14141a');
+
+function createSeatLabels(seats, screenZ) {
+  if (!seats.length || typeof document === 'undefined') return null;
+
+  const tileSize = 64;
+  const columns = Math.ceil(Math.sqrt(seats.length));
+  const rows = Math.ceil(seats.length / columns);
+  const canvas = document.createElement('canvas');
+  canvas.width = columns * tileSize;
+  canvas.height = rows * tileSize;
+  const context = canvas.getContext('2d');
+  if (!context) return null;
+
+  const plane = new THREE.PlaneGeometry(0.44, 0.15);
+  const geometries = [];
+  const matrix = new THREE.Matrix4();
+  const quaternion = new THREE.Quaternion();
+  const position = new THREE.Vector3();
+  const scale = new THREE.Vector3(1, 1, 1);
+
+  seats.forEach((seat, index) => {
+    const column = index % columns;
+    const row = Math.floor(index / columns);
+    const label = `${seat.rowLabel || ''}${seat.seatNumber ?? ''}` || seat.id;
+    const x = column * tileSize;
+    const y = row * tileSize;
+
+    context.fillStyle = '#090b11';
+    context.fillRect(x, y, tileSize, tileSize);
+    context.strokeStyle = '#e2e8f0';
+    context.lineWidth = 3;
+    context.strokeRect(x + 2, y + 2, tileSize - 4, tileSize - 4);
+    context.fillStyle = '#f8fafc';
+    context.font = `bold ${Math.max(16, Math.min(30, 180 / label.length))}px Arial, sans-serif`;
+    context.textAlign = 'center';
+    context.textBaseline = 'middle';
+    context.fillText(label, x + tileSize / 2, y + tileSize / 2, tileSize - 8);
+
+    const geometry = plane.clone();
+    const uv = geometry.getAttribute('uv');
+    for (let uvIndex = 0; uvIndex < uv.count; uvIndex += 1) {
+      uv.setXY(
+        uvIndex,
+        (column + uv.getX(uvIndex)) / columns,
+        (rows - row - 1 + uv.getY(uvIndex)) / rows
+      );
+    }
+    uv.needsUpdate = true;
+
+    const yaw = Math.atan2(-seat.x, screenZ - seat.z) + Math.PI;
+    position.set(seat.x, seat.y + 0.82, seat.z + 0.32);
+    quaternion.setFromEuler(new THREE.Euler(0, yaw, 0));
+    matrix.compose(position, quaternion, scale);
+    geometry.applyMatrix4(matrix);
+    geometries.push(geometry);
+  });
+
+  plane.dispose();
+  const geometry = mergeGeometries(geometries);
+  geometries.forEach((item) => item.dispose());
+  if (!geometry) return null;
+
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  texture.minFilter = THREE.LinearFilter;
+  texture.magFilter = THREE.LinearFilter;
+  texture.generateMipmaps = false;
+  return { geometry, texture };
+}
 
 export const InstancedSeats = ({
   seats,
@@ -39,6 +107,10 @@ export const InstancedSeats = ({
 
   const pointerDownPos = useRef(null);
   const lastHoverMove = useRef(0);
+  const seatLabels = useMemo(
+    () => createSeatLabels(seats, dimensions.screenZ),
+    [seats, dimensions.screenZ]
+  );
 
   const geometries = useMemo(() => {
     const cushionShape = new THREE.Shape();
@@ -122,6 +194,14 @@ export const InstancedSeats = ({
     };
   }, [geometries]);
 
+  useEffect(
+    () => () => {
+      seatLabels?.geometry.dispose();
+      seatLabels?.texture.dispose();
+    },
+    [seatLabels]
+  );
+
   const count = seats.length;
 
   useEffect(() => {
@@ -171,17 +251,15 @@ export const InstancedSeats = ({
       const isBooked = bookedSet.has(seat.id);
       const isSelected = mySelectedSet.has(seat.id);
       const isReserved = otherReservedSet.has(seat.id);
-      const isHoveredOrFocused = hoveredSeatId === seat.id || focusedSeatId === seat.id;
+      const isHoveredOrFocused =
+        !isBooked && (hoveredSeatId === seat.id || focusedSeatId === seat.id);
       const isRec = showRecommendations && recommendedSet.has(seat.id) && !isBooked && !isReserved;
       const matchesFilter = categoryFilter === 'ALL' || seat.category === categoryFilter;
 
       let fabricColor = COLOR_STANDARD;
       let ledColor = new THREE.Color('#271216');
 
-      if (isBooked) {
-        fabricColor = COLOR_BOOKED;
-        ledColor = new THREE.Color('#7f1d1d');
-      } else if (isSelected) {
+      if (isSelected) {
         fabricColor = COLOR_SELECTED_CART;
         ledColor = COLOR_SELECTED_CART;
       } else if (isHoveredOrFocused) {
@@ -222,6 +300,9 @@ export const InstancedSeats = ({
         if (isRec) {
           ledColor = new THREE.Color('#f8fafc');
         }
+      }
+      if (isBooked) {
+        ledColor = new THREE.Color('#271216');
       }
 
       const finalFabric = fabricColor.clone();
@@ -371,6 +452,16 @@ export const InstancedSeats = ({
       <instancedMesh ref={ledTrimRef} args={[geometries.ledGeo, undefined, count]}>
         <meshBasicMaterial />
       </instancedMesh>
+
+      {seatLabels && (
+        <mesh geometry={seatLabels.geometry} renderOrder={1}>
+          <meshBasicMaterial
+            map={seatLabels.texture}
+            side={THREE.DoubleSide}
+            toneMapped={false}
+          />
+        </mesh>
+      )}
 
       {recommendedSeatsList.length > 0 && (
         <instancedMesh

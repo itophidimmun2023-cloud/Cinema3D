@@ -1,4 +1,4 @@
-import React, { lazy, Suspense, useEffect, useMemo, useState } from 'react';
+import React, { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { doc, serverTimestamp, setDoc } from 'firebase/firestore';
 import {
@@ -33,7 +33,7 @@ const LazyCinemaCanvas = lazy(() =>
 export const BookingExperiencePage = ({ isHomePage = false }) => {
   const { showId: routeShowId } = useParams();
   const navigate = useNavigate();
-  const { user, setAuthModalOpen } = useAuth();
+  const { user, authReady, setAuthModalOpen } = useAuth();
 
   const [activeShowId, setActiveShowId] = useState(routeShowId);
   const [show, setShow] = useState(null);
@@ -45,7 +45,6 @@ export const BookingExperiencePage = ({ isHomePage = false }) => {
   const [auditorium, setAuditorium] = useState(null);
   const [foodItems, setFoodItems] = useState([]);
   const [settings, setSettings] = useState({
-    cashAtCounterEnabled: true,
     seatLockTimeoutSeconds: 300,
     taxRatePercent: 13,
     convenienceFeePerTicketNpr: 35,
@@ -70,6 +69,7 @@ export const BookingExperiencePage = ({ isHomePage = false }) => {
   const [checkoutError, setCheckoutError] = useState(null);
   const [confirmedBooking, setConfirmedBooking] = useState(null);
   const [countdownSec, setCountdownSec] = useState(0);
+  const paymentReturnHandledRef = useRef(false);
 
   useEffect(() => {
     if (routeShowId) {
@@ -287,6 +287,118 @@ export const BookingExperiencePage = ({ isHomePage = false }) => {
     }
   };
 
+  const handleBookingCreated = async (booking) => {
+    setConfirmedBooking(booking);
+    setCheckoutOpen(false);
+
+    try {
+      const key = 'cineverse_recent_bookings';
+      const existing = JSON.parse(localStorage.getItem(key) || '[]');
+      localStorage.setItem(key, JSON.stringify([booking.bookingCode, ...existing].slice(0, 20)));
+    } catch {
+      // ignore storage errors
+    }
+
+    if (user && user.emailVerified) {
+      try {
+        await setDoc(doc(db, 'bookings', booking.id), {
+          id: booking.id,
+          bookingCode: booking.bookingCode,
+          qrPayload: booking.qrPayload,
+          userId: user.uid,
+          movieTitle: booking.movieTitle,
+          cinemaName: booking.cinemaName,
+          auditoriumName: booking.auditoriumName,
+          date: booking.date,
+          startTime: booking.startTime,
+          seatLabels: booking.seats.map((s) => s.seatId),
+          grandTotalNpr: booking.grandTotalNpr,
+          paymentMethod: booking.paymentMethod,
+          status: booking.status,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } catch (err) {
+        handleFirestoreError(err, OperationType.WRITE, `bookings/${booking.id}`);
+      }
+    }
+  };
+
+  useEffect(() => {
+    if (!authReady) return;
+    const url = new URL(window.location.href);
+    if (url.searchParams.get('paymentReturn') !== '1' || paymentReturnHandledRef.current) return;
+    paymentReturnHandledRef.current = true;
+
+    const clearPaymentReturn = () => navigate(url.pathname, { replace: true });
+    const pendingCheckout = (() => {
+      try {
+        return JSON.parse(sessionStorage.getItem('cineverse_pending_checkout') || 'null');
+      } catch {
+        return null;
+      }
+    })();
+    if (!pendingCheckout) {
+      setCheckoutError('Could not restore the pending checkout. Please select your seats again.');
+      setCheckoutOpen(true);
+      clearPaymentReturn();
+      return;
+    }
+
+    const khaltiPidx = url.searchParams.get('pidx');
+    const esewaData = url.searchParams.get('data')?.replace(/ /g, '+');
+    if (pendingCheckout.paymentMethod === 'khalti') {
+      const status = url.searchParams.get('status');
+      if (!khaltiPidx || (status && status.toLowerCase() !== 'completed')) {
+        sessionStorage.removeItem('cineverse_pending_checkout');
+        setCheckoutError('Khalti payment was not completed. Your booking was not confirmed.');
+        setCheckoutOpen(true);
+        clearPaymentReturn();
+        return;
+      }
+    } else if (!esewaData) {
+      sessionStorage.removeItem('cineverse_pending_checkout');
+      setCheckoutError('eSewa did not return a payment confirmation. Your booking was not confirmed.');
+      setCheckoutOpen(true);
+      clearPaymentReturn();
+      return;
+    }
+
+    let cancelled = false;
+    setSubmitting(true);
+    (async () => {
+      try {
+        const headers = { 'Content-Type': 'application/json' };
+        if (user) headers.Authorization = `Bearer ${await user.getIdToken()}`;
+        const response = await fetch(apiUrl('/api/bookings'), {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            ...pendingCheckout,
+            khaltiPidx: khaltiPidx || undefined,
+            esewaData: esewaData || undefined,
+          }),
+        });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || 'Payment verification failed.');
+        sessionStorage.removeItem('cineverse_pending_checkout');
+        clearPaymentReturn();
+        await handleBookingCreated(result.booking);
+      } catch (error) {
+        sessionStorage.removeItem('cineverse_pending_checkout');
+        setCheckoutError(error instanceof Error ? error.message : 'Payment verification failed.');
+        setCheckoutOpen(true);
+        clearPaymentReturn();
+      } finally {
+        if (!cancelled) setSubmitting(false);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [authReady, user, navigate]);
+
   const handleCompleteBooking = async (e) => {
     e.preventDefault();
     if (!show || selectedSeatObjects.length === 0) return;
@@ -308,11 +420,51 @@ export const BookingExperiencePage = ({ isHomePage = false }) => {
           foodCart: foodCartArr,
           couponCode: appliedCoupon?.code,
           method: paymentMethod,
+          customerName,
+          customerEmail,
+          customerPhone,
+          returnUrl: `${window.location.origin}${window.location.pathname}?paymentReturn=1`,
         }),
       });
       const initData = await initResp.json();
       if (!initResp.ok) {
         throw new Error(initData.error || 'Could not initiate payment.');
+      }
+
+      const pendingCheckout = {
+        sessionId,
+        customerName,
+        customerEmail,
+        customerPhone,
+        showId: show.id,
+        seatIds: mySelectedSeatIds,
+        foodCart: foodCartArr,
+        couponCode: appliedCoupon?.code,
+        paymentMethod,
+        bookingRef: initData.bookingRef,
+      };
+      if (initData.mode === 'live') {
+        sessionStorage.setItem('cineverse_pending_checkout', JSON.stringify(pendingCheckout));
+        if (paymentMethod === 'khalti' && initData.paymentUrl) {
+          window.location.assign(initData.paymentUrl);
+          return;
+        }
+        if (paymentMethod === 'esewa' && initData.paymentUrl && initData.paymentFields) {
+          const form = document.createElement('form');
+          form.method = 'POST';
+          form.action = initData.paymentUrl;
+          Object.entries(initData.paymentFields).forEach(([name, value]) => {
+            const input = document.createElement('input');
+            input.type = 'hidden';
+            input.name = name;
+            input.value = String(value);
+            form.appendChild(input);
+          });
+          document.body.appendChild(form);
+          form.submit();
+          return;
+        }
+        throw new Error(`Unable to redirect to ${paymentMethod} checkout.`);
       }
 
       const headers = { 'Content-Type': 'application/json' };
@@ -323,17 +475,8 @@ export const BookingExperiencePage = ({ isHomePage = false }) => {
         method: 'POST',
         headers,
         body: JSON.stringify({
+          ...pendingCheckout,
           userId: user?.uid || sessionId,
-          sessionId,
-          customerName,
-          customerEmail,
-          customerPhone,
-          showId: show.id,
-          seatIds: mySelectedSeatIds,
-          foodCart: foodCartArr,
-          couponCode: appliedCoupon?.code,
-          paymentMethod,
-          bookingRef: initData.bookingRef,
           providerToken: initData.sandboxToken,
         }),
       });
@@ -342,41 +485,7 @@ export const BookingExperiencePage = ({ isHomePage = false }) => {
         throw new Error(bookData.error || 'Booking confirmation failed.');
       }
 
-      const booking = bookData.booking;
-      setConfirmedBooking(booking);
-      setCheckoutOpen(false);
-
-      try {
-        const key = 'cineverse_recent_bookings';
-        const existing = JSON.parse(localStorage.getItem(key) || '[]');
-        localStorage.setItem(key, JSON.stringify([booking.bookingCode, ...existing].slice(0, 20)));
-      } catch {
-        // ignore storage errors
-      }
-
-      if (user && user.emailVerified) {
-        try {
-          await setDoc(doc(db, 'bookings', booking.id), {
-            id: booking.id,
-            bookingCode: booking.bookingCode,
-            qrPayload: booking.qrPayload,
-            userId: user.uid,
-            movieTitle: booking.movieTitle,
-            cinemaName: booking.cinemaName,
-            auditoriumName: booking.auditoriumName,
-            date: booking.date,
-            startTime: booking.startTime,
-            seatLabels: booking.seats.map((s) => s.seatId),
-            grandTotalNpr: booking.grandTotalNpr,
-            paymentMethod: booking.paymentMethod,
-            status: booking.status,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-        } catch (err) {
-          handleFirestoreError(err, OperationType.WRITE, `bookings/${booking.id}`);
-        }
-      }
+      await handleBookingCreated(bookData.booking);
     } catch (err) {
       setCheckoutError(err instanceof Error ? err.message : 'Checkout error.');
     } finally {
@@ -737,13 +846,11 @@ export const BookingExperiencePage = ({ isHomePage = false }) => {
                     </div>
 
                     <div className="grid grid-cols-2 gap-2.5">
-                      {['esewa', 'cash'].map((method) => {
+                      {['esewa', 'khalti'].map((method) => {
                         const cap = paymentCaps?.[method];
-                        if (cap && !cap.enabled) return null;
-                        const label =
-                          cap?.label ||
-                          (method === 'esewa' ? 'eSewa Wallet' : 'Cash at Counter');
-                        const isSandbox = cap?.mode === 'sandbox' && method !== 'cash';
+                        if (!cap?.enabled) return null;
+                        const label = cap.label || (method === 'esewa' ? 'eSewa' : 'Khalti');
+                        const isSandbox = cap.mode === 'sandbox';
                         return (
                           <button
                             key={method}
@@ -764,13 +871,13 @@ export const BookingExperiencePage = ({ isHomePage = false }) => {
                       })}
                     </div>
                     {paymentCaps &&
-                      !Object.values(paymentCaps).some((capability) => capability.enabled) && (
+                      !['esewa', 'khalti'].some((method) => paymentCaps[method]?.enabled) && (
                         <div className="mt-2.5 rounded border border-red-400/35 bg-red-500/15 p-2.5 text-[11px] text-red-200">
-                          No payment methods are currently enabled. Please contact the cinema.
+                          eSewa and Khalti are currently unavailable. Please contact the cinema.
                         </div>
                       )}
 
-                    {paymentMethod !== 'cash' && paymentCaps?.[paymentMethod]?.mode === 'sandbox' && (
+                    {paymentCaps?.[paymentMethod]?.mode === 'sandbox' && (
                       <div className="mt-2.5 rounded border border-amber-400/35 bg-amber-500/15 p-2.5 text-[11px] text-amber-200">
                         Sandbox / Demo Payment Mode: no real funds are charged until merchant keys are configured.
                       </div>

@@ -101,7 +101,7 @@ export const SeatMap2D = ({
                           aria-label={`Row ${seat.rowLabel} Seat ${seat.seatNumber}, ${seat.category}, NPR ${seat.priceNpr}, ${isBooked ? 'Booked' : isReserved ? 'Reserved' : isSelected ? 'Selected' : 'Available'}`}
                           className={`relative flex h-8 w-8 items-center justify-center rounded-md border font-mono-num text-[11px] font-medium transition-transform active:scale-95 sm:h-9 sm:w-9 ${btnClasses}`}
                         >
-                          {seat.seatNumber}
+                          {seat.rowLabel}{seat.seatNumber}
                           {isRec && !isSelected && (
                             <Sparkles className="absolute -top-1.5 -right-1.5 h-3 w-3 text-cyan-300" />
                           )}

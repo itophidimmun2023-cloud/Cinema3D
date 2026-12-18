@@ -57,20 +57,19 @@ export const CameraRig = ({
         };
       case 'overview':
       default: {
-        const target = new THREE.Vector3(0, dimensions.height / 2, midZ);
-        const radius = Math.sqrt(
-          (dimensions.width / 2) ** 2 +
-          (dimensions.depth / 2) ** 2 +
-          (dimensions.height / 2) ** 2
+        const mobileOverview = size.width < 768;
+        const target = new THREE.Vector3(
+          0,
+          dimensions.height * (mobileOverview ? 0.42 : 0.43),
+          dimensions.screenZ + dimensions.depth * (mobileOverview ? 0.02 : 0.28)
         );
-        const verticalFov = THREE.MathUtils.degToRad(camera.fov);
-        const aspect = Math.max(size.width / Math.max(1, size.height), 0.35);
-        const horizontalFov = 2 * Math.atan(Math.tan(verticalFov / 2) * aspect);
-        const limitingFov = Math.min(verticalFov, horizontalFov);
-        const distance = (radius / Math.sin(limitingFov / 2)) * 1.12;
-        const direction = new THREE.Vector3(-0.2, 0.42, 0.88).normalize();
+        const pos = new THREE.Vector3(
+          0,
+          dimensions.height * (mobileOverview ? 0.55 : 0.54),
+          backWallZ - (mobileOverview ? 1.2 : 1.8)
+        );
         return {
-          pos: target.clone().addScaledVector(direction, distance),
+          pos,
           target,
         };
       }
@@ -110,21 +109,24 @@ export const CameraRig = ({
     };
   }, [preset, presetNonce, selectedSeat?.id, dimensions, size.width, size.height, camera, isSoftwareGl]);
 
+  useEffect(() => {
+    if (!(camera instanceof THREE.PerspectiveCamera)) return;
+    const aspect = Math.max(0.1, size.width / Math.max(1, size.height));
+    const mobileOverviewFov = THREE.MathUtils.radToDeg(
+      2 * Math.atan(Math.tan(THREE.MathUtils.degToRad(28)) / aspect)
+    );
+    camera.fov =
+      preset === 'overview' && size.width < 768
+        ? THREE.MathUtils.clamp(mobileOverviewFov, 58, 102)
+        : 58;
+    camera.updateProjectionMatrix();
+  }, [camera, preset, size.width, size.height]);
+
   const clampCameraInsideAuditorium = () => {
     const minX = -halfW + 1.1;
     const maxX = halfW - 1.1;
     const minZ = dimensions.screenZ + 2.1;
     const maxZ = backWallZ - 1.0;
-
-    if (
-      camera.position.x < minX ||
-      camera.position.x > maxX ||
-      camera.position.z < minZ ||
-      camera.position.z > maxZ ||
-      camera.position.y > dimensions.height - 0.95
-    ) {
-      return;
-    }
 
     camera.position.x = THREE.MathUtils.clamp(camera.position.x, minX, maxX);
     camera.position.z = THREE.MathUtils.clamp(camera.position.z, minZ, maxZ);
@@ -158,10 +160,11 @@ export const CameraRig = ({
       makeDefault
       enableDamping={!isSoftwareGl}
       dampingFactor={0.07}
-      enablePan
+      rotateSpeed={0.55}
+      enablePan={false}
       enableZoom
       minDistance={1.4}
-      maxDistance={Math.max(80, dimensions.depth * 3)}
+      maxDistance={Math.max(18, dimensions.depth * (size.width < 768 ? 1 : 0.7))}
       maxPolarAngle={Math.PI * 0.62}
       minPolarAngle={0.18}
       onStart={() => {
